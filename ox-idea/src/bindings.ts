@@ -818,6 +818,11 @@ export const commands = {
 	javaDebugServer: (module: string) => typedError<number, IdeError>(__TAURI_INVOKE("java_debug_server", { module })),
 	/**  Incremental build of the jdtls workspace serving `module` (e.g. before HotSwap). */
 	javaBuildWorkspace: (module: string, request: number | null) => typedError<JavaBuildStatus, IdeError>(__TAURI_INVOKE("java_build_workspace", { module, request })),
+	/**
+	 *  Manual jdtls restart: saves a corruption snapshot, restarts the server and
+	 *  waits for Java readiness (`ServiceReady` + quiescent import), not just LSP readiness.
+	 */
+	javaRestart: () => typedError<JavaRestartReport, IdeError>(__TAURI_INVOKE("java_restart")),
 	/**  Starts a session owned by this window: its events (and those of child sessions) go here only. */
 	debugStart: (config: LaunchConfig) => typedError<DebugSessionId, IdeError>(__TAURI_INVOKE("debug_start", { config })),
 	debugSetBreakpoints: (path: string, breakpoints: Breakpoint[]) => typedError<BreakpointState[], IdeError>(__TAURI_INVOKE("debug_set_breakpoints", { path, breakpoints })),
@@ -5282,6 +5287,23 @@ export type JavaLaunchInfo = {
 	errorCount: number,
 	/**  Likely causes of the errors worth telling the user (e.g. a missing Lombok agent). */
 	hints: string[],
+};
+
+/**
+ *  Outcome of a manual jdtls restart (`java_restart`): whether the fresh instance
+ *  reached Java readiness, and where the pre-restart corruption snapshot was saved.
+ */
+export type JavaRestartReport = {
+	/**
+	 *  The fresh instance reported `ServiceReady` and the workspace went quiescent
+	 *  within the wait budget; `false` also covers a server that never finished importing.
+	 */
+	ready: boolean,
+	/**
+	 *  Snapshot of the stderr tail and server status, saved under
+	 *  `<root>/.oxidea/snapshots/` before the restart.
+	 */
+	snapshot: IpcPath | null,
 };
 
 export type JavaSettings = {

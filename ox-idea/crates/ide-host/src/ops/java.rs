@@ -6,9 +6,10 @@ use crate::rpc::Dispatcher;
 use super::build::load;
 use ide_build::compile;
 use ide_core::{CancellationToken, IdeError, IdeResult, RequestId};
-use ide_lsp::jdtls::{JavaBuildStatus, JavaLaunchInfo};
+use ide_lsp::jdtls::{JavaBuildStatus, JavaLaunchInfo, JavaRestartReport};
 use ide_run::BuildPolicy;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Cancellable with `cancel_request(request)`.
 /// Builds the workspace (when `build`), then resolves the runtime (or test)
@@ -359,6 +360,59 @@ pub async fn java_debug_server(host: &Host, window: &str, module: PathBuf) -> Id
     project.lsp.java_debug_server(&module).await
 }
 
+/// Saves a corruption snapshot (server status + stderr tail) under
+/// `<root>/.oxidea/snapshots/` before a manual restart, so a reproducible
+/// corruption keeps its evidence across the restart that clears it.
+fn save_corruption_snapshot(
+    root: &std::path::Path,
+    status: &str,
+    stderr: Option<String>,
+) -> Option<PathBuf> {
+    let dir = ide_core::project_dir::path(root, "snapshots");
+    std::fs::create_dir_all(&dir).ok()?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let path = dir.join(format!("jdtls-{secs}.log"));
+    let mut body = format!("jdtls corruption snapshot (unix {secs})\nserver status: {status}\n");
+    if let Some(stderr) = stderr {
+        body.push_str("\n--- stderr tail ---\n");
+        body.push_str(&stderr);
+    }
+    std::fs::write(&path, body).ok()?;
+    Some(path)
+}
+
+/// Manual jdtls restart: saves a corruption snapshot, restarts the server and
+/// waits for Java readiness (`ServiceReady` + quiescent import), not just LSP
+/// readiness — a restart that only reached LSP readiness would hand the caller
+/// a still-corrupt build state.
+pub async fn java_restart(host: &Host, window: &str) -> IdeResult<JavaRestartReport> {
+    let project = host.project(window)?;
+    let info = project
+        .lsp
+        .servers()
+        .iter()
+        .find(|s| s.name == "jdtls")
+        .cloned()
+        .ok_or_else(|| IdeError::not_found("jdtls is not configured for this workspace"))?;
+    let stderr = project.lsp.java_stderr_tail(info.id, 200);
+    let snapshot = save_corruption_snapshot(
+        &info.root.clone().into_path_buf(),
+        &format!("{:?}", info.status),
+        stderr,
+    );
+    let ready = project.lsp.restart_java(info.id, Duration::from_secs(180)).await?;
+    if let Some(bridge) = &project.kotlin_bridge {
+        bridge.schedule();
+    }
+    Ok(JavaRestartReport {
+        ready,
+        snapshot: snapshot.map(ide_core::IpcPath::from),
+    })
+}
+
 /// Incremental build of the jdtls workspace serving `module` (e.g. before HotSwap).
 pub async fn java_build_workspace(
     host: &Host,
@@ -385,6 +439,7 @@ pub(crate) fn register(d: &mut Dispatcher) {
             .await
     });
     d.add("java_debug_server", |c| async move { java_debug_server(&c.host, &c.window, c.arg("module")?).await });
+    d.add("java_restart", |c| async move { java_restart(&c.host, &c.window).await });
     d.add("java_build_workspace", |c| async move {
         java_build_workspace(&c.host, &c.window, c.arg("module")?, c.arg("request")?).await
     });

@@ -323,6 +323,19 @@ pub struct JavaCompileError {
     pub message: String,
 }
 
+/// Outcome of a manual jdtls restart (`java_restart`): whether the fresh instance
+/// reached Java readiness, and where the pre-restart corruption snapshot was saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct JavaRestartReport {
+    /// The fresh instance reported `ServiceReady` and the workspace went quiescent
+    /// within the wait budget; `false` also covers a server that never finished importing.
+    pub ready: bool,
+    /// Snapshot of the stderr tail and server status, saved under
+    /// `<root>/.oxidea/snapshots/` before the restart.
+    pub snapshot: Option<ide_core::IpcPath>,
+}
+
 /// Error diagnostics sorted by file and position, capped at `limit`, and their total.
 pub fn compile_errors(
     diagnostics: Vec<(PathBuf, lsp_types::Diagnostic)>,
@@ -540,6 +553,32 @@ async fn wait_java_ready(server: &Server, generation: u64, wait: Duration, cance
 }
 
 impl LspManager {
+    /// Tail of the server's stderr ring buffer, for corruption snapshots taken
+    /// before a manual restart.
+    pub fn java_stderr_tail(&self, server: ide_core::ServerId, n: usize) -> Option<String> {
+        let s = self.servers.lock().iter().find(|s| s.id == server)?.clone();
+        Some(s.stderr_tail(n))
+    }
+
+    /// Restart `server` and wait for Java-level readiness: the fresh instance
+    /// reported `ServiceReady` and the workspace went quiescent, so the import has
+    /// started and ended and the build compiles against the complete classpath.
+    /// Unlike [`LspManager::restart`], which returns once the LSP session is up,
+    /// this also waits out the (slow) workspace import — a restart that only
+    /// reached LSP readiness would leave the caller with a still-corrupt build state.
+    pub async fn restart_java(&self, server: ide_core::ServerId, wait: Duration) -> IdeResult<bool> {
+        self.restart(server).await?;
+        let s = self
+            .servers
+            .lock()
+            .iter()
+            .find(|s| s.id == server)
+            .cloned()
+            .ok_or_else(|| IdeError::not_found(format!("unknown language server {server}")))?;
+        let Some(run) = s.running() else { return Ok(false) };
+        Ok(wait_java_ready(&s, run.generation, wait, &CancellationToken::new()).await)
+    }
+
     /// m2e generates a project-specific forbidden-reference error, overriding
     /// workspace defaults. Apply those defaults only to cache-owned metadata.
     async fn java_configure_compiler(&self, server: &Server, run: &Running) -> IdeResult<bool> {

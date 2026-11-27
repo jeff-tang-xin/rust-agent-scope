@@ -88,8 +88,24 @@ export async function refreshServers() {
 }
 
 export async function restartServer(id: ServerId) {
+  const server = useServers.getState().servers.get(id);
   try {
-    await call(commands.lspRestart(id));
+    if (server?.name === "jdtls") {
+      // jdtls: wait out the workspace import (ServiceReady + quiescent), not just
+      // the LSP session, and keep a corruption snapshot of the bad state.
+      const report = await call(commands.javaRestart());
+      if (!report.ready) {
+        notifications().notify({
+          group: "lsp",
+          level: "warning",
+          title: "Java language server restarted, but the workspace import did not finish in time",
+          body: "The build state may still be incomplete; check the server status before launching.",
+          key: "java-restart-incomplete",
+        });
+      }
+    } else {
+      await call(commands.lspRestart(id));
+    }
   } catch (e) {
     notifications().notify({
       group: "lsp",

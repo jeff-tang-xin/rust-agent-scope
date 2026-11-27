@@ -4,7 +4,7 @@ use crate::state::AppState;
 use ide_core::{IdeResult, RequestId};
 #[allow(unused_imports)]
 pub use ide_host::ops::java::*;
-use ide_lsp::jdtls::JavaLaunchInfo;
+use ide_lsp::jdtls::{JavaLaunchInfo, JavaRestartReport};
 use ide_run::BuildPolicy;
 use std::path::PathBuf;
 use tauri::{State, Window};
@@ -31,6 +31,14 @@ pub async fn java_resolve_launch(
 #[specta::specta]
 pub async fn java_debug_server(window: Window, state: State<'_, AppState>, module: PathBuf) -> IdeResult<u16> {
     ide_host::ops::java::java_debug_server(&state.host, window.label(), module).await
+}
+
+/// Manual jdtls restart: saves a corruption snapshot, restarts the server and
+/// waits for Java readiness (`ServiceReady` + quiescent import), not just LSP readiness.
+#[tauri::command]
+#[specta::specta]
+pub async fn java_restart(window: Window, state: State<'_, AppState>) -> IdeResult<JavaRestartReport> {
+    ide_host::ops::java::java_restart(&state.host, window.label()).await
 }
 
 /// Incremental build of the jdtls workspace serving `module` (e.g. before HotSwap).
