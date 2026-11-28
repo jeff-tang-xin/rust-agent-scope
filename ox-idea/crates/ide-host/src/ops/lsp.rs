@@ -278,6 +278,13 @@ pub async fn lsp_signature_help(host: &Host, window: &str, doc: DocId, pos: Pos)
 }
 
 pub async fn lsp_goto(host: &Host, window: &str, doc: DocId, pos: Pos, kind: GotoKind) -> IdeResult<Vec<Location>> {
+    // Local declarations first (tree-sitter scope analysis + the project index):
+    // a certain local answer is instant and survives a failing language server.
+    if kind == GotoKind::Definition
+        && let Some(locations) = super::nav::local_definition(host, window, doc, pos).await?
+    {
+        return Ok(locations);
+    }
     if kind == GotoKind::Definition
         && let Some(plugins) = crate::plugins::editor_plugin_host()
     {

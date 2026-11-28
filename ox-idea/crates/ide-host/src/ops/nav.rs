@@ -2,9 +2,10 @@ use super::doc::blocking;
 use crate::Host;
 use crate::Project;
 use crate::rpc::Dispatcher;
-use ide_core::{DocId, IdeResult, IpcPath, Location, Pos};
+use ide_core::{CancellationToken, DocId, IdeResult, IpcPath, Location, OutlineItem, Pos, Range};
 use ide_index::{ExtensionCount, FileMatch, IndexStatus, SymbolFilter, SymbolMatch};
 use ide_language::{FileReference, WebReference};
+use ide_syntax::{Locals, Snapshot};
 use ide_workspace::file_refs::{self, PathCompletion};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -160,6 +161,171 @@ pub async fn web_unresolved_references(host: &Host, window: &str, doc: DocId) ->
             .collect())
     })
     .await
+}
+
+/// Local (no language server) go-to-definition: the declaration of the identifier
+/// at `pos` resolved from the document itself — scope analysis first, then the
+/// file's own declarations, then the project index and only when that answer is
+/// unambiguous. `None` when nothing local is certain: `lsp_goto` then falls back
+/// to the language server, so the fast path never trades correctness for speed.
+///
+/// Java only for now; `OXIDEA_JAVA_LOCAL_GOTO=0` turns the fast path off.
+pub async fn local_definition(host: &Host, window: &str, doc: DocId, pos: Pos) -> IdeResult<Option<Vec<Location>>> {
+    let project = host.project(window)?;
+    blocking(move || local_definition_at(&project, doc, pos)).await
+}
+
+fn local_definition_at(project: &Project, doc: DocId, pos: Pos) -> IdeResult<Option<Vec<Location>>> {
+    if !java_local_goto_enabled() {
+        return Ok(None);
+    }
+    let snap = project.documents.text_snapshot(doc)?;
+    if snap.large || snap.language.as_str() != "java" {
+        return Ok(None);
+    }
+    let (path, _version) = project.documents.identity(doc)?;
+    let cancel = CancellationToken::new();
+    let s = Snapshot::doc(doc, snap.version, &snap.language, &snap.text);
+    let name = match project.structure.locals(&s, pos, &cancel) {
+        // A local variable's declaration is exact: nothing to disambiguate.
+        Ok(Locals::Local { symbol }) => return Ok(Some(vec![Location::file(path, symbol.definition)])),
+        Ok(Locals::NotLocal { name, .. }) => name,
+        // No identifier under the caret, or no scope analysis for the language.
+        _ => return Ok(None),
+    };
+    // The file's own declarations: a member or type spelled this way in the
+    // document is what a language server would resolve to.
+    let mut found = Vec::new();
+    collect_named(&project.syntax.outline(doc, &snap.language, snap.version, &snap.text), &name, &mut found);
+    if !found.is_empty() {
+        return Ok(Some(found.into_iter().map(|range| Location::file(path.clone(), range)).collect()));
+    }
+    // Then the project index, only for a unique type declaration (same package
+    // wins over other packages when it is the only candidate there).
+    let current_dir = relative_dir(&project.root, &path);
+    Ok(pick_unique_type(&project.index.find_symbols(&name, SymbolFilter::Types, 50), &name, current_dir.as_deref())
+        .map(|m| vec![Location::file(m.path.to_path_buf(), m.range)]))
+}
+
+/// Type declarations spelled exactly `name`, with the selection range (the name
+/// itself) so a jump lands on the identifier, not the whole declaration.
+///
+/// Types only: a bare member name (`foo()` in Java is a member position) may
+/// denote another class's method, so methods and fields are left to the
+/// language server — the fast path must never jump to the wrong declaration.
+fn collect_named(items: &[OutlineItem], name: &str, out: &mut Vec<Range>) {
+    for item in items {
+        if item.name == name && item.kind.is_type_like() {
+            out.push(item.selection_range);
+        }
+        collect_named(&item.children, name, out);
+    }
+}
+
+/// Directory of a `rel_path` as displayed by the index (`src/main/java/com/foo`),
+/// normalized to `/` so the comparison ignores the platform separator.
+fn rel_dir_of(rel_path: &str) -> Option<String> {
+    let normalized = rel_path.replace('\\', "/");
+    normalized.rsplit_once('/').map(|(dir, _)| dir.to_owned())
+}
+
+/// The document's own package directory, relative to the project root.
+fn relative_dir(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let dir = rel.parent()?.to_string_lossy().replace('\\', "/");
+    (!dir.is_empty()).then_some(dir)
+}
+
+/// A unique exact-name type among `matches`: one candidate in the document's own
+/// package wins over candidates elsewhere; several candidates in the same
+/// package or several across other packages are ambiguous (`None`).
+fn pick_unique_type<'a>(matches: &'a [SymbolMatch], name: &str, current_dir: Option<&str>) -> Option<&'a SymbolMatch> {
+    let exact: Vec<&SymbolMatch> = matches.iter().filter(|m| m.name == name).collect();
+    if exact.is_empty() {
+        return None;
+    }
+    let same: Vec<&SymbolMatch> = matches
+        .iter()
+        .filter(|m| m.name == name && current_dir.is_some_and(|dir| rel_dir_of(&m.rel_path).as_deref() == Some(dir)))
+        .collect();
+    match (same.len(), exact.len()) {
+        (1, _) => Some(same[0]),
+        (0, 1) => Some(exact[0]),
+        _ => None,
+    }
+}
+
+fn java_local_goto_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OXIDEA_JAVA_LOCAL_GOTO").map_or(true, |v| v != "0"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ide_core::SymbolKind;
+
+    fn matched(name: &str, rel_path: &str) -> SymbolMatch {
+        SymbolMatch {
+            name: name.to_owned(),
+            kind: SymbolKind::Class,
+            container: None,
+            path: IpcPath::from(std::path::PathBuf::from(rel_path)),
+            rel_path: rel_path.to_owned(),
+            range: Range::default(),
+            score: 0,
+            indices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unique_type_across_packages_wins() {
+        let matches = vec![matched("Order", "src/main/java/com/shop/Order.java")];
+        let picked = pick_unique_type(&matches, "Order", Some("src/main/java/com/shop"));
+        assert_eq!(picked.map(|m| m.rel_path.as_str()), Some("src/main/java/com/shop/Order.java"));
+    }
+
+    #[test]
+    fn same_package_wins_over_other_packages() {
+        let matches = vec![
+            matched("Order", "src/main/java/com/shop/Order.java"),
+            matched("Order", "src/main/java/com/shop/api/Order.java"),
+        ];
+        let picked = pick_unique_type(&matches, "Order", Some("src/main/java/com/shop"));
+        assert_eq!(picked.map(|m| m.rel_path.as_str()), Some("src/main/java/com/shop/Order.java"));
+    }
+
+    #[test]
+    fn ambiguous_across_packages_is_rejected() {
+        let matches = vec![
+            matched("Order", "src/main/java/com/shop/Order.java"),
+            matched("Order", "src/main/java/com/shop/api/Order.java"),
+        ];
+        assert!(pick_unique_type(&matches, "Order", Some("src/main/java/com/other")).is_none());
+    }
+
+    #[test]
+    fn editor_in_subpackage_prefers_its_own_directory() {
+        let matches = vec![
+            matched("Order", "src/main/java/com/shop/Order.java"),
+            matched("Order", "src/main/java/com/shop/dto/Order.java"),
+        ];
+        let picked = pick_unique_type(&matches, "Order", Some("src/main/java/com/shop/dto"));
+        assert_eq!(picked.map(|m| m.rel_path.as_str()), Some("src/main/java/com/shop/dto/Order.java"));
+    }
+
+    #[test]
+    fn inexact_names_never_match() {
+        let matches = vec![matched("Order", "src/main/java/com/shop/Order.java")];
+        assert!(pick_unique_type(&matches, "order", Some("src/main/java/com/shop")).is_none());
+    }
+
+    #[test]
+    fn windows_separators_compare_as_slashes() {
+        let matches = vec![matched("Order", "src\\main\\java\\com\\shop\\Order.java")];
+        let picked = pick_unique_type(&matches, "Order", Some("src/main/java/com/shop"));
+        assert!(picked.is_some());
+    }
 }
 
 /// Commands of this module the remote server answers.
