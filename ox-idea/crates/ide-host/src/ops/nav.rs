@@ -56,6 +56,18 @@ pub fn find_symbols(
     Ok(host.project(window)?.index.find_symbols(&query, filter, limit as usize))
 }
 
+/// Classes declared in the dependency jars of the Maven / Gradle caches: Go to
+/// Class over library code. `jar` + `entry` build the `jar:` URI that opens
+/// their source (or the class itself) through the language server.
+pub fn jar_symbols(
+    host: &Host,
+    window: &str,
+    query: String,
+    limit: u32,
+) -> IdeResult<Vec<ide_index::JarClassMatch>> {
+    Ok(host.project(window)?.jars.search(&query, limit as usize))
+}
+
 pub fn mark_recent(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
     host.project(window)?.index.mark_recent(&path);
     Ok(())
@@ -337,6 +349,7 @@ pub(crate) fn register(d: &mut Dispatcher) {
     d.add("find_symbols", |c| async move {
         find_symbols(&c.host, &c.window, c.arg("query")?, c.arg("filter")?, c.arg("limit")?)
     });
+    d.add("jar_symbols", |c| async move { jar_symbols(&c.host, &c.window, c.arg("query")?, c.arg("limit")?) });
     d.add("mark_recent", |c| async move { mark_recent(&c.host, &c.window, c.arg("path")?) });
     d.add("remove_recent", |c| async move { remove_recent(&c.host, &c.window, c.arg("path")?) });
     d.add("recent_files", |c| async move { recent_files(&c.host, &c.window) });

@@ -3,7 +3,7 @@
  * and the flat row list (section headers + "more" rows) the dialog renders.
  */
 import type { Action } from "@/platform/actions";
-import type { FileMatch, LineMatch, SymbolMatch, WorkspaceSymbol } from "@/platform/ipc";
+import type { FileMatch, JarClassMatch, LineMatch, SymbolMatch, WorkspaceSymbol } from "@/platform/ipc";
 import type { SettingsSearchEntry } from "@/workbench/contributions";
 import { tx } from "@/platform/i18n";
 import { basename, isTypeKind, relDir, symbolDisplayName } from "../common/open";
@@ -92,6 +92,8 @@ export interface SymbolItem {
   indices: number[];
   /** From the language server rather than the index. */
   lsp?: boolean;
+  /** Library class: the `jar:` URI to open instead of `path`. */
+  uri?: string;
   /** Pre-computed relevance (endpoints: the request path matched `n` segments up). */
   score?: number;
 }
@@ -181,6 +183,32 @@ export function symbolItem(m: SymbolMatch): SymbolItem {
     rel: m.relPath,
     line: m.range.start.line,
     col: m.range.start.col,
+    indices: m.indices,
+  };
+}
+
+/** Percent-encodes each segment, keeping separators and the drive letter: `C:/a b/c.jar` → `C:/a%20b/c.jar`. */
+function uriPath(path: string): string {
+  return path
+    .split("/")
+    .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join("/");
+}
+
+/** Library class of a dependency jar; `uri` opens its source (or the class file). */
+export function jarClassItem(m: JarClassMatch): SymbolItem {
+  return {
+    kind: "symbol",
+    key: `j:${m.jar}:${m.entry}`,
+    name: m.simple,
+    display: m.simple,
+    symbolKind: "class",
+    container: m.package || null,
+    path: m.jar,
+    rel: basename(m.jar),
+    line: 0,
+    col: 0,
+    uri: `jar:file:///${uriPath(m.jar)}!/${uriPath(m.entry)}`,
     indices: m.indices,
   };
 }

@@ -4,7 +4,7 @@ use crate::state::AppState;
 use ide_core::{DocId, IdeResult, IpcPath, Pos};
 #[allow(unused_imports)]
 pub use ide_host::ops::nav::*;
-use ide_index::{ExtensionCount, FileMatch, IndexStatus, SymbolFilter, SymbolMatch};
+use ide_index::{ExtensionCount, FileMatch, IndexStatus, JarClassMatch, SymbolFilter, SymbolMatch};
 use ide_language::FileReference;
 use ide_workspace::file_refs::PathCompletion;
 use std::path::PathBuf;
@@ -55,6 +55,18 @@ pub fn find_symbols(
     limit: u32,
 ) -> IdeResult<Vec<SymbolMatch>> {
     ide_host::ops::nav::find_symbols(&state.host, window.label(), query, filter, limit)
+}
+
+/// Classes of the dependency jars in the Maven / Gradle caches (Go to Class).
+#[tauri::command]
+#[specta::specta]
+pub fn jar_symbols(
+    window: Window,
+    state: State<'_, AppState>,
+    query: String,
+    limit: u32,
+) -> IdeResult<Vec<JarClassMatch>> {
+    ide_host::ops::nav::jar_symbols(&state.host, window.label(), query, limit)
 }
 
 #[tauri::command]

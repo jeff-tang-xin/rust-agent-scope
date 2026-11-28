@@ -144,6 +144,64 @@ describe("SeController", () => {
     expect(last().sections.get("symbols")!.items).toHaveLength(1);
   });
 
+  it("adds library classes after the project's own, with a jar: URI", async () => {
+    const { c, last } = setup({
+      findSymbols: async () => [
+        {
+          name: "OrderController",
+          kind: "class",
+          container: null,
+          path: "/p/src/OrderController.java",
+          relPath: "src/OrderController.java",
+          range: { start: { line: 1, col: 0 }, end: { line: 1, col: 5 } },
+          score: 1,
+          indices: [0],
+        },
+      ],
+      jarSymbols: async () => [
+        {
+          name: "com.example.OrderDto",
+          simple: "OrderDto",
+          package: "com.example",
+          jar: "C:/Users/x/.m2/repository/demo-1.0.jar",
+          entry: "com/example/OrderDto.class",
+          score: 1,
+          indices: [0, 5],
+        },
+      ],
+    });
+    c.run({ query: "ord", tab: "classes", includeNonProject: false, extra: {} });
+    await flush();
+    const items = last().sections.get("classes")!.items;
+    expect(items.map((i) => i.name)).toEqual(["OrderController", "OrderDto"]);
+    const lib = items[1]!;
+    expect(lib.kind === "symbol" && lib.uri).toBe(
+      "jar:file:///C:/Users/x/.m2/repository/demo-1.0.jar!/com/example/OrderDto.class",
+    );
+    expect(lib.kind === "symbol" && lib.container).toBe("com.example");
+    expect(lib.kind === "symbol" && lib.rel).toBe("demo-1.0.jar");
+    expect(last().sections.get("classes")!.loading).toBe(false);
+  });
+
+  it("keeps library classes out of a file-set-scoped search", async () => {
+    const jarSymbols = vi.fn(async () => [
+      {
+        name: "com.example.OrderDto",
+        simple: "OrderDto",
+        package: "com.example",
+        jar: "C:/jars/demo.jar",
+        entry: "com/example/OrderDto.class",
+        score: 1,
+        indices: [0],
+      },
+    ]);
+    const inFileSet = () => false;
+    const { c, last } = setup({ jarSymbols, inFileSet });
+    c.run({ query: "ord", tab: "classes", includeNonProject: false, extra: {}, fileSet: "production" });
+    await flush();
+    expect(last().sections.get("classes")!.items).toEqual([]);
+  });
+
   it("streams text matches up to the limit", async () => {
     const searchText = vi.fn(async (_id: number, q: SearchQuery, onFile: (f: FileMatches) => void) => {
       expect(q.maxMatches).toBe(7);

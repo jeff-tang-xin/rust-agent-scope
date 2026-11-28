@@ -17,10 +17,12 @@ use std::time::Duration;
 
 mod data;
 mod filter;
+mod jars;
 mod matching;
 mod store;
 mod worker;
 
+pub use jars::{JarClassIndex, JarClassMatch, JarIndexStatus};
 pub use worker::MAX_SYMBOL_FILE;
 use worker::{Job, MAX_RECENT, Shared};
 

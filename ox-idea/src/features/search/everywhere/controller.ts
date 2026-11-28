@@ -9,6 +9,7 @@ import type { Action } from "@/platform/actions";
 import type {
   FileMatch,
   FileMatches,
+  JarClassMatch,
   ProjectFileSet,
   RequestId,
   SearchQuery,
@@ -32,6 +33,7 @@ import {
   mergeSymbols,
   sectionsFor,
   textItems,
+  jarClassItem,
   type SeItem,
   type SeTab,
   type SectionId,
@@ -41,6 +43,8 @@ import {
 export interface SeDeps {
   findFiles(query: string, limit: number): Promise<FileMatch[]>;
   findSymbols(query: string, filter: SymbolFilter, limit: number): Promise<SymbolMatch[]>;
+  /** Classes of the dependency jars; rejects with `unavailable` when none are cached. */
+  jarSymbols?(query: string, limit: number): Promise<JarClassMatch[]>;
   /** Optional language-server symbols; rejects with `unavailable` when no server. */
   workspaceSymbols?(request: RequestId, query: string): Promise<WorkspaceSymbol[]>;
   /** Streams text matches; resolves when the search finished or was cancelled. */
@@ -315,8 +319,10 @@ export class SeController {
     // Over-fetch in the All tab (types are filtered out of Symbols there) and under a filter.
     const fetch = filter ? limit * 4 + 1 : opts.excludeTypes ? limit * 2 + 1 : limit + 1;
     let index: SymbolMatch[] = [];
+    let jar: SymbolItem[] = [];
     let lsp: WorkspaceSymbol[] = [];
     let indexDone = false;
+    let jarDone = !this.deps.jarSymbols || opts.excludeTypes;
     let lspDone = !this.deps.workspaceSymbols;
     const keep = this.scopeFilter(req);
     const publish = () => {
@@ -324,13 +330,17 @@ export class SeController {
       const passed = merged.items.filter(
         (i) => (!keep || keep(i.path)) && (!filter || passesFilter(filter, i.path, i.symbolKind)),
       );
-      const items = filter ? passed.slice(0, limit) : passed;
+      // Library classes come after the project's own: they match by name only.
+      const libraries = jar.filter(
+        (i) => (!keep || keep(i.path)) && (!filter || passesFilter(filter, i.path, i.symbolKind)),
+      );
+      const items = filter ? [...passed, ...libraries].slice(0, limit) : [...passed, ...libraries];
       this.set(
         id,
         gen,
         items,
-        merged.hasMore || index.length >= fetch || passed.length > items.length,
-        !(indexDone && lspDone),
+        merged.hasMore || index.length >= fetch || items.length > (filter ? limit : passed.length),
+        !(indexDone && lspDone && jarDone),
       );
     };
     const lspPromise = this.deps.workspaceSymbols
@@ -347,6 +357,19 @@ export class SeController {
             if (indexDone) publish();
           })
       : Promise.resolve();
+    const withJars = !jarDone
+      ? (this.deps.jarSymbols!(text, fetch) as Promise<JarClassMatch[]>)
+          .then((r) => {
+            jar = r.map(jarClassItem);
+          })
+          .catch(() => {
+            /* no jar index / unavailable */
+          })
+          .finally(() => {
+            jarDone = true;
+            if (indexDone) publish();
+          })
+      : Promise.resolve();
     try {
       index = await this.deps.findSymbols(text, typesOnly ? "types" : "all", fetch);
     } catch {
@@ -354,7 +377,7 @@ export class SeController {
     }
     indexDone = true;
     publish();
-    await lspPromise;
+    await Promise.all([lspPromise, withJars]);
   }
 
   /** Path filter of a root-based scope, or null when every project file counts. */

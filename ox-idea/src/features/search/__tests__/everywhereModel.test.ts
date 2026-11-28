@@ -4,6 +4,7 @@ import type { SymbolMatch, WorkspaceSymbol } from "@/platform/ipc";
 import {
   buildRows,
   fileItem,
+  jarClassItem,
   matchActions,
   mergeSymbols,
   parseCommand,
@@ -40,6 +41,40 @@ const ws = (name: string, kind: WorkspaceSymbol["kind"], path: string, line: num
   location: { path, range: range(line) },
 });
 const opts = { root: "/p", includeNonProject: false, typesOnly: false, excludeTypes: false, limit: 10 };
+
+describe("jarClassItem", () => {
+  it("shows the simple name and package, and opens through a percent-encoded jar: URI", () => {
+    const item = jarClassItem({
+      name: "com.example.OrderDto",
+      simple: "OrderDto",
+      package: "com.example",
+      jar: "C:/Program Files/repo/demo 1.0.jar",
+      entry: "com/example/OrderDto.class",
+      score: 5,
+      indices: [0, 5],
+    });
+    expect(item.name).toBe("OrderDto");
+    expect(item.display).toBe("OrderDto");
+    expect(item.symbolKind).toBe("class");
+    expect(item.container).toBe("com.example");
+    expect(item.rel).toBe("demo 1.0.jar");
+    expect(item.uri).toBe("jar:file:///C:/Program%20Files/repo/demo%201.0.jar!/com/example/OrderDto.class");
+    expect(item.indices).toEqual([0, 5]);
+  });
+
+  it("has no container for the default package", () => {
+    const item = jarClassItem({
+      name: "Solo",
+      simple: "Solo",
+      package: "",
+      jar: "C:/jars/a.jar",
+      entry: "Solo.class",
+      score: 1,
+      indices: [0],
+    });
+    expect(item.container).toBeNull();
+  });
+});
 
 describe("mergeSymbols", () => {
   it("keeps index order and appends unknown LSP symbols, deduplicated", () => {

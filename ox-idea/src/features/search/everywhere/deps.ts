@@ -13,6 +13,7 @@ export function ipcDeps(ctx: ContextKeys): SeDeps {
   return {
     findFiles: (q, limit) => call(commands.findFiles(q, limit)),
     findSymbols: (q, filter, limit) => call(commands.findSymbols(q, filter, limit)),
+    jarSymbols: (q, limit) => call(commands.jarSymbols(q, limit)),
     workspaceSymbols: (request, q) => call(commands.lspWorkspaceSymbols(request, q)),
     searchText: async (request, query, onFile) => {
       await streamSearch(request, query, onFile);

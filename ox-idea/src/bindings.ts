@@ -393,6 +393,8 @@ export const commands = {
 	/**  Folders holding indexed files, for `@` references. */
 	findDirs: (query: string, limit: number) => typedError<FileMatch[], IdeError>(__TAURI_INVOKE("find_dirs", { query, limit })),
 	findSymbols: (query: string, filter: SymbolFilter, limit: number) => typedError<SymbolMatch[], IdeError>(__TAURI_INVOKE("find_symbols", { query, filter, limit })),
+	/**  Classes of the dependency jars in the Maven / Gradle caches (Go to Class). */
+	jarSymbols: (query: string, limit: number) => typedError<JarClassMatch[], IdeError>(__TAURI_INVOKE("jar_symbols", { query, limit })),
 	markRecent: (path: string) => typedError<null, IdeError>(__TAURI_INVOKE("mark_recent", { path })),
 	/**  Recently opened files, most recent first (⌘E). */
 	recentFiles: () => typedError<IpcPath[], IdeError>(__TAURI_INVOKE("recent_files")),
@@ -5248,6 +5250,27 @@ export type IssueLink = {
 	pattern?: string,
 	/**  Link with `$0` (whole match) / `$1`… (groups) placeholders. */
 	link?: string,
+};
+
+/**  One class declared in a dependency jar. */
+export type JarClassMatch = {
+	/**  Fully qualified: `com.foo.OrderController`. */
+	name: string,
+	/**  Last segment of `name`. */
+	simple: string,
+	/**  Everything before the simple name (`com.foo`); empty in the default package. */
+	package: string,
+	/**  The jar the class is in. */
+	jar: IpcPath,
+	/**
+	 *  Entry path inside the jar: `com/foo/OrderController.class`. A `jar:`
+	 *  URI built from `jar` and `entry` opens the source via the artifact's
+	 *  sources jar when one is cached.
+	 */
+	entry: string,
+	score: number,
+	/**  Char indices of the query match inside `simple`, for highlighting. */
+	indices: number[],
 };
 
 /**  Result of `java/buildWorkspace` (jdtls `BuildWorkspaceStatus`). */

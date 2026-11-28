@@ -33,6 +33,9 @@ pub struct Project {
     /// Undo stack of file move / rename refactorings.
     pub moves: FileMoves,
     pub index: Arc<ProjectIndex>,
+    /// Class names of the dependency jars in the Maven / Gradle caches (Go to
+    /// Class over library code); `jar:` entries open through `ide-lsp`.
+    pub jars: Arc<ide_index::JarClassIndex>,
     pub lsp: Arc<LspManager>,
     /// Git repositories: the one containing the project root and those nested below it.
     pub repos: Arc<RwLock<Repos>>,
@@ -130,6 +133,10 @@ impl Host {
             sink.clone(),
         )?;
         mark("index");
+        let jars = ide_index::JarClassIndex::open(
+            self.local_data_dir.join("index").join(&project_key).join("jar-classes.json"),
+            jar_roots(&root, &settings.effective()),
+        );
         let lsp = LspManager::new(root.clone(), languages.clone(), sink.clone());
         lsp.set_execution_allowed(trusted.load(Ordering::Acquire));
         lsp.set_content_roots(extra_roots.clone());
@@ -550,6 +557,7 @@ impl Host {
             history,
             moves: FileMoves::new(),
             index,
+            jars,
             lsp,
             repos,
             external_log_repos: RwLock::default(),
@@ -697,6 +705,10 @@ impl Host {
             history,
             moves: FileMoves::new(),
             index,
+            jars: ide_index::JarClassIndex::new(
+                self.local_data_dir.join("index").join(&project_key).join("jar-classes.json"),
+                Vec::new(),
+            ),
             lsp,
             repos: Arc::default(),
             external_log_repos: RwLock::default(),
@@ -1169,6 +1181,27 @@ pub fn history_retention(settings: &ide_core::settings::Settings) -> ide_workspa
 /// A workspace uses its root only for state, never as indexed content.
 fn index_roots(root: &Path, folders: Vec<PathBuf>) -> ide_index::IndexRoots {
     ide_index::IndexRoots { include_root: !root.join(ide_workspace::workspace::FILE).is_file(), folders }
+}
+
+/// Where dependency jars live: the user Maven repository (configured or
+/// `~/.m2/repository`) and the Gradle module cache.
+fn jar_roots(root: &Path, settings: &ide_core::settings::Settings) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(repo) = ide_sdk::apply::maven_local_repository(root, settings)
+        .or_else(ide_build::maven::default_local_repo)
+        && repo.is_dir()
+    {
+        roots.push(repo);
+    }
+    let gradle_home = std::env::var_os("GRADLE_USER_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".gradle")));
+    if let Some(cache) = gradle_home.map(|g| g.join("caches").join("modules-2").join("files-2.1"))
+        && cache.is_dir()
+    {
+        roots.push(cache);
+    }
+    roots
 }
 
 /// Workspace members in manifest order, or extra Project Structure directories and the

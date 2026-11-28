@@ -4790,9 +4790,11 @@ dependencies = [
  "rayon",
  "redb",
  "serde",
+ "serde_json",
  "specta",
  "tempfile",
  "tracing",
+ "zip",
 ]
 
 [[package]]

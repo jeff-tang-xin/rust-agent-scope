@@ -28,7 +28,7 @@ thread_local! {
     static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT.match_paths()));
 }
 
-fn with_matcher<R>(f: impl FnOnce(&mut Matcher) -> R) -> R {
+pub(crate) fn with_matcher<R>(f: impl FnOnce(&mut Matcher) -> R) -> R {
     MATCHER.with(|m| f(&mut m.borrow_mut()))
 }
 

@@ -220,6 +220,7 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
         nav::find_files,
         nav::find_dirs,
         nav::find_symbols,
+        nav::jar_symbols,
         nav::mark_recent,
         nav::recent_files,
         nav::remove_recent,

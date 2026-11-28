@@ -904,6 +904,7 @@ function isNavigationRow(row: SeRow): row is NavigationRow {
 function openResult(row: NavigationRow, options: Parameters<typeof openLocation>[2]): Promise<void> {
   if (row.kind === "file")
     return openLocation(row.path, row.line !== null ? { line: row.line, col: row.col ?? 0 } : null, options);
+  if (row.kind === "symbol" && row.uri) return openLocation(row.uri, null, options);
   return openLocation(
     row.path,
     {
