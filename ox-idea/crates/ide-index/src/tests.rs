@@ -467,6 +467,35 @@ fn bench_large_project() {
     }
 }
 
+/// Synthetic in-memory symbol search over a 10k-file project (the acceptance
+/// yardstick for symbol lookup: "well under 50ms"). Run with:
+/// `cargo test -p ide-index bench_symbol_queries -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_symbol_queries() {
+    use std::time::Instant;
+    let s = bench_support::SyntheticIndex::new(10_000, 5);
+    eprintln!("synthetic project: {} files, {} symbols", s.file_count(), s.symbol_count());
+    let queries = ["OCo", "process_order", "PaySe", "haCar", "UserService", "zzzz", "q"];
+    let mut times = Vec::new();
+    for q in queries {
+        for _ in 0..20 {
+            let t = Instant::now();
+            let r = s.find_symbols(q, SymbolFilter::All, 50);
+            times.push(t.elapsed());
+            std::hint::black_box(r);
+        }
+    }
+    times.sort();
+    eprintln!(
+        "find_symbols p50 {:?} p90 {:?} max {:?}",
+        times[times.len() / 2],
+        times[times.len() * 9 / 10],
+        times.last().unwrap()
+    );
+    assert!(*times.last().unwrap() < Duration::from_millis(50), "max {:?}", times.last().unwrap());
+}
+
 #[test]
 fn compact_keeps_results() {
     let f = Fixture::new(&[("src/order.rs", "struct Order;\nfn place_order() {}\n"), ("b.rs", "fn b() {}\n")]);
