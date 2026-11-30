@@ -430,6 +430,19 @@ fn build_member(
     let state_store = build_state_store(&dir.join("state"))?;
     let mut toolkit = Toolkit::new();
     register_base_tools(&mut toolkit, &workspace, memory_workspace, true)?;
+    // 成员权限：按 team 规则在**自己的工具面**上算（成员只有基础工具，绑定
+    // 服务器/数据库对其不开放，传空）；用户对本工作区的永久授权照常继承。
+    // 成员由 TeamDelegateTool 驱动，没有确认回传通道（RequireUserConfirm 无人
+    // 应答）——ask 规则在成员里降级为带说明的 Deny：成员只读，写文件/shell
+    // 交回 lead 走人工审批，而不是永远挂在等确认上。
+    let permission_context = default_permission_context(
+        &read_only_tool_names(&toolkit),
+        StudioMode::Team,
+        &[],
+        &[],
+        data_dir,
+        workspace_id,
+    );
     HarnessAgentBuilder::new()
         .name(&member.name)
         .sys_prompt(agentscope_harness::agent::build_subagent_sys_prompt(
@@ -444,6 +457,8 @@ fn build_member(
         // 成员同样是持久化会话：孤儿工具调用恢复与主 agent 保持一致，
         // 否则成员会话一旦留下孤儿就会永久卡死。
         .enable_pending_tool_recovery(Some(true))
+        .permission_context(permission_context)
+        .without_permission_prompts(true)
         .build()
 }
 
@@ -451,12 +466,17 @@ fn build_member(
 /// 工具面**（对齐 Java `buildGeneralPurposeFactory` 的 `capturedParentToolkit.copy()`：
 /// 分身能干 lead 能干的活，含 shell/web/db），同模型；会话状态复用工作区
 /// state store（spawn 派生的 child session id 不冲突）。
+///
+/// 权限：继承 lead 的权限上下文快照，且没有审批通道（见
+/// `ReActAgentBuilder::without_permission_prompts`）——只读与永久授权的工具
+/// 照常放行，ask 规则降级为带说明的 Deny，需要审批的步骤交回 lead。
 fn build_spawn_agent(
     name: &str,
     sys_prompt_body: &str,
     provider: &ModelProviderConfig,
     state_store: Arc<dyn AgentStateStore>,
     lead_toolkit: &Toolkit,
+    permission_context: &PermissionContextState,
 ) -> Result<Arc<ReActAgent>, String> {
     let toolkit = allowlisted_inherited_toolkit(Some(lead_toolkit), &[]);
     let agent = ReActAgent::builder()
@@ -469,6 +489,8 @@ fn build_spawn_agent(
         // 分身与主 agent 同策略：孤儿工具调用补齐**错误**结果，避免分身
         // 会话因缺配对被模型协议层判 400 后永久卡死。
         .enable_pending_tool_recovery(true)
+        .permission_context(permission_context.clone())
+        .without_permission_prompts(true)
         .build()
         .map_err(|e| format!("build subagent `{name}`: {e}"))?;
     Ok(Arc::new(agent))
@@ -485,12 +507,14 @@ fn build_subagent_manager(
     lead_sys_prompt: &str,
     state_store: Arc<dyn AgentStateStore>,
     lead_toolkit: &Toolkit,
+    permission_context: &PermissionContextState,
 ) -> Result<Arc<DefaultAgentManager>, String> {
     let manager = Arc::new(DefaultAgentManager::new());
     let store = Arc::clone(&state_store);
     let body = lead_sys_prompt.to_string();
     let provider = provider.clone();
     let lead_toolkit = lead_toolkit.copy();
+    let permission_context = permission_context.clone();
     let factory: Arc<SubagentFactory> = Arc::new(move |_rc| {
         build_spawn_agent(
             GENERAL_PURPOSE_NAME,
@@ -498,6 +522,7 @@ fn build_subagent_manager(
             &provider,
             Arc::clone(&store),
             &lead_toolkit,
+            &permission_context,
         )
     });
     let decl: SubagentDeclaration = serde_json::from_value(serde_json::json!({
@@ -789,12 +814,25 @@ pub fn build_agent(
     // 子任务）。必须在全部业务工具注册完成之后构建——分身全量继承 lead 的
     // 工具面（对齐 Java buildGeneralPurposeFactory 的 capturedParentToolkit.copy()），
     // 否则分身缺 shell/web/db，接到需要执行命令的子任务只能失败重试。
+    //
+    // 分身的权限上下文必须在派发工具注册**之前**算（分身工具面是此刻的 toolkit
+    // 快照，不含派发工具）；lead 自己的上下文在下面按完整工具面再算一次——两者
+    // 只差派发工具的只读放行，分身没有这些工具，无影响。
     if mode == StudioMode::Solo {
+        let spawn_permission_context = default_permission_context(
+            &read_only_tool_names(&toolkit),
+            mode,
+            &eff_servers,
+            &eff_databases,
+            data_dir,
+            &ws.id,
+        );
         let manager = build_subagent_manager(
             provider,
             &agent.sys_prompt,
             Arc::clone(&state_store),
             &toolkit,
+            &spawn_permission_context,
         )?;
         let core = AgentSpawnCore::new(manager, Arc::clone(&task_repo), 0);
         toolkit.register(Arc::new(AgentSpawnTool::new(Arc::clone(&core))));
@@ -803,11 +841,7 @@ pub fn build_agent(
     }
 
     // 只读工具名单：toolkit move 进 builder 前收集（权限白名单依据）。
-    let read_only_tools: Vec<String> = toolkit
-        .tool_names()
-        .into_iter()
-        .filter(|name| toolkit.get(name).is_some_and(|tool| tool.is_read_only()))
-        .collect();
+    let read_only_tools = read_only_tool_names(&toolkit);
     // Skill 清单（L1 元数据，渐进披露第一层）：项目级在前、用户级在后，同名
     // 项目级优先——与 load_skill 的仓库检索顺序一致。内置分组与冲突裁决引导
     // 都在 harness 的 skill_section_markdown 里统一渲染（框架行为）。
@@ -911,6 +945,15 @@ pub fn build_agent(
     }
     let agent = builder.build()?;
     Ok(BuiltAgent { agent })
+}
+
+/// toolkit 里 `is_read_only()` 的工具名（权限 allow 白名单依据）。
+fn read_only_tool_names(toolkit: &Toolkit) -> Vec<String> {
+    toolkit
+        .tool_names()
+        .into_iter()
+        .filter(|name| toolkit.get(name).is_some_and(|tool| tool.is_read_only()))
+        .collect()
 }
 
 /// 新会话的默认权限上下文：危险工具（shell 执行、文件写入/编辑）→ ask 行为，

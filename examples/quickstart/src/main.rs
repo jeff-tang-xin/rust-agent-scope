@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use agentscope_core::error::Result;
 use agentscope_core::event::AgentEventKind;
 use agentscope_core::message::Msg;
+use agentscope_core::permission::AllowAll;
 use agentscope_core::tool::{Tool, ToolOutput, Toolkit};
 use agentscope_core::{Agent, JsonFileAgentStateStore, ReActAgent};
 use agentscope_model_openai::OpenAIChatModel;
@@ -80,6 +81,10 @@ async fn main() -> Result<()> {
         .sys_prompt("你是一个乐于助人的助手，回答请使用中文。需要时可以调用工具。")
         .model(Arc::new(model))
         .toolkit(toolkit)
+        // 框架默认是 fail-closed 的「每条工具调用都要审批」，而本示例没有审批
+        // 界面——不显式放行，get_current_time 会卡在等确认。示例工具无副作用，
+        // 显式 AllowAll；真实应用请配置 permission_context（规则引擎）。
+        .permission(Arc::new(AllowAll))
         .state_store(Arc::new(state_store))
         .default_session_id("quickstart")
         .build()?;

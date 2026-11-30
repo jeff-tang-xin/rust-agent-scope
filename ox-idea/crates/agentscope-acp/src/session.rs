@@ -1520,6 +1520,13 @@ mod tests {
                 ..Default::default()
             };
             builder = builder.permission_context(state);
+        } else {
+            // 不测 ask 的用例显式放行（Bypass 模式）：框架默认是 fail-closed 的
+            // RequireApprovalAll，不设权限 echo 会卡在等审批。
+            builder = builder.permission_context(
+                agentscope_core::permission::PermissionContextState::default()
+                    .with_mode(agentscope_core::permission::PermissionMode::Bypass),
+            );
         }
         let agent = Arc::new(builder.build().expect("build agent"));
         (agent, model)
@@ -1679,6 +1686,11 @@ mod tests {
                     .model(model.clone())
                     .toolkit(toolkit)
                     .max_iters(5)
+                    // update_plan 非只读：显式放行（Bypass），专注验证计划更新事件。
+                    .permission_context(
+                        agentscope_core::permission::PermissionContextState::default()
+                            .with_mode(agentscope_core::permission::PermissionMode::Bypass),
+                    )
                     .build()
                     .expect("build agent"),
             )
@@ -1769,6 +1781,11 @@ mod tests {
                     .model(model.clone())
                     .toolkit(toolkit)
                     .max_iters(5)
+                    // plan_write 非只读：显式放行（Bypass），专注验证 plan 文件落盘。
+                    .permission_context(
+                        agentscope_core::permission::PermissionContextState::default()
+                            .with_mode(agentscope_core::permission::PermissionMode::Bypass),
+                    )
                     .build()
                     .expect("build agent"),
             )
