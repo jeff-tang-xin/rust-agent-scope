@@ -139,21 +139,54 @@ impl DbCatalog {
     }
 }
 
-/// 语句分类（词法级，与 sql_tool.rs 的只读白名单同一口径）。
+/// 语句分类（词法级；`db_query` 免确认与 `db_dml` 审批共用这一处口径）。
+///
+/// 只读判定是 **fail-closed** 的：只有「只读开头 + 全文不含写动词」才归 `read`，
+/// 其余一律 `write` / `unknown`（都要走审批）。相对旧实现补上的漏洞：
+/// - `WITH ... DELETE/UPDATE/INSERT`：CTE 后跟写语句，旧实现按 `with` 一律判只读；
+/// - `EXPLAIN ANALYZE`：会真实执行被解释的语句；
+/// - `SELECT ... INTO OUTFILE / DUMPFILE / @var`、`nextval`/`setval`、`FOR UPDATE` 等
+///   有副作用的读；
+/// - `PRAGMA name = value` 形式的赋值（`PRAGMA name(value)` 读取形式仍按只读）。
+///
+/// 词法判定不解析语法：`SELECT` 里出现 `merge`、列名叫 `into` 之类会误判成 `write`——
+/// 代价只是多一次审批，方向是安全的。
 pub fn classify(sql: &str) -> &'static str {
-    let head = sql
-        .trim()
-        .trim_start_matches('(')
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match head.as_str() {
-        "select" | "with" | "explain" | "show" | "describe" | "desc" | "pragma" => "read",
+    let lower = sql.trim().trim_start_matches('(').to_ascii_lowercase();
+    let head = lower.split_whitespace().next().unwrap_or("");
+    let has_write_verb = has_write_verb(&lower);
+    match head {
+        "select" | "with" | "show" | "describe" | "desc" => {
+            if has_write_verb { "write" } else { "read" }
+        }
+        "explain" => {
+            // EXPLAIN ANALYZE（PG）/ EXPLAIN (ANALYZE) 会真实执行被解释的语句
+            if has_write_verb || lower.contains("analyze") || lower.contains("analyse") {
+                "write"
+            } else {
+                "read"
+            }
+        }
+        "pragma" => {
+            // `PRAGMA name = value` 是赋值（如 writable_schema=1）；读取形式放行
+            if has_write_verb || lower.contains('=') { "write" } else { "read" }
+        }
         "insert" | "update" | "delete" | "replace" | "merge" | "create" | "drop" | "alter"
         | "truncate" | "grant" | "revoke" | "begin" | "commit" | "rollback" | "call" => "write",
         _ => "unknown",
     }
+}
+
+/// 全文是否出现写动词 / 有副作用的函数名（按整词比对，`updated_at` 这类标识符不算）。
+fn has_write_verb(lower: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "insert", "update", "delete", "merge", "create", "drop", "alter", "truncate", "grant",
+        "revoke", "call", "into", "outfile", "dumpfile", "nextval", "setval", "set_config",
+        "pg_terminate_backend", "pg_cancel_backend", "lo_import", "lo_export",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| VERBS.contains(&word))
 }
 
 /// 执行一条 SQL（单条；分号结尾允许，多语句拒绝——与只读工具同口径）。
@@ -975,6 +1008,19 @@ mod tests {
         }
         assert_eq!(classify(""), "unknown");
         assert_eq!(classify("vacuum"), "unknown");
+        // fail-closed：看起来只读、实际有副作用或无法确认的语句不得免确认
+        // （旧实现：with/explain 一律只读，以下全部漏过）
+        for sql in [
+            "WITH deleted AS (DELETE FROM t RETURNING *) SELECT * FROM deleted",
+            "with cte as (select 1) update t set a = 1",
+            "EXPLAIN ANALYZE delete from t",
+            "select * from t into outfile '/tmp/x'",
+            "SELECT nextval('seq')",
+            "select * from t for update",
+            "pragma journal_mode=WAL",
+        ] {
+            assert_ne!(classify(sql), "read", "{sql}");
+        }
     }
 
     #[test]
