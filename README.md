@@ -33,7 +33,7 @@
 |-------|--------|
 | `agentscope-core` | 框架核心：消息、模型契约（Model/Formatter）、Toolkit、ReAct 循环、middleware 6 扩展点、state/session 层、权限 |
 | `agentscope-model-openai` | OpenAI Chat Completions（兼容 DashScope 兼容模式、DeepSeek、vLLM 等一切 OpenAI 协议端点） |
-| `agentscope-model-openai-official` | OpenAI Responses API |
+| `agentscope-model-openai-official` | OpenAI 官方 Responses API（`POST /v1/responses`）——与 `agentscope-model-openai` 的 Chat Completions 是两个不同协议，线格式互不兼容；HTTP 层同为 reqwest 手写，**不是**官方 SDK 封装 |
 | `agentscope-model-anthropic` | Anthropic Messages API |
 | `agentscope-model-gemini` | Google Gemini generateContent |
 | `agentscope-model-ollama` | Ollama 原生 `/api/chat` |
