@@ -2,6 +2,7 @@
 name = "agentscope-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Core abstractions for building agents in Rust, modeled after AgentScope Java 2.0"
 
@@ -11,5 +12,12 @@ base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 uuid = { workspace = true }
+
+[dev-dependencies]
+# 仅测试需要：#[tokio::test]（macros）与多线程运行时；库本身只用到 sync/rt/time（见根 Cargo.toml）。
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

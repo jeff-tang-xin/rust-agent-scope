@@ -2,8 +2,14 @@
 name = "agentscope-browser"
 version = "0.1.0"
 edition = "2021"
+# MSRV 覆盖：本 crate 依赖 chromiumoxide 0.9.1 树（chromiumoxide_types 的清单用 edition 2024），
+# 该族要求 rustc / cargo ≥ 1.85，高于工作区基线；其余成员仍按工作区 rust-version 构建。
+rust-version = "1.85"
 description = "Browser automation toolset for agentscope agents: a real Chromium browser (headless) driven over CDP, shared by the studio and ox-idea apps"
 license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
 
 [dependencies]
 agentscope-core = { path = "../agentscope-core" }

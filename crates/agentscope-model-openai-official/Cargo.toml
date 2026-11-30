@@ -3,7 +3,10 @@ name = "agentscope-model-openai-official"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "OpenAI Responses API model provider for agentscope-core"
+description = "OpenAI Responses API model provider for agentscope-core (the official Responses protocol, not the official SDK; a different wire format from agentscope-model-openai's Chat Completions)"
+
+[lints]
+workspace = true
 
 [dependencies]
 agentscope-core = { path = "../agentscope-core" }

@@ -625,7 +625,6 @@ async fn pump_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn context_window_defaults_unknown_and_is_settable() {

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Google Gemini generateContent API model provider for agentscope-core"
 
+[lints]
+workspace = true
+
 [dependencies]
 agentscope-core = { path = "../agentscope-core" }
 async-trait = { workspace = true }

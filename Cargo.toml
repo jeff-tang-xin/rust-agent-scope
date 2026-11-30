@@ -20,6 +20,16 @@ exclude = ["ox-idea"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# MSRV（最低支持 Rust 版本）：自身代码用到 `LazyLock`（std 1.80）与 `Option::is_none_or`（std 1.82）；
+# 依赖侧 ICU4X 2.x 家族（zerovec 0.11.9 / zerovec-derive，经 reqwest → url → idna 传入）要求 1.83。
+# 两相取高：1.83。实测：`cargo +1.83 check --workspace --exclude agentscope-browser` 通过——所用锁
+# 由新版 cargo 按 1.83 做 MSRV 感知解析（`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`）。
+# `agentscope-browser` 因 chromiumoxide 树用 edition 2024 单独声明 1.85（见该 crate 的 Cargo.toml）。
+# 注意：本仓自带的 Cargo.lock 由新版 cargo 解析，其中一条（chacha20 → cpufeatures 0.3，位于 reqwest
+# 的可选 quinn 子图）用 edition 2024，清单需 cargo ≥1.85 才能解析——因此拿 1.83 构建**本仓自身**
+# 需先按 MSRV 重新解析锁（用上面那条环境变量跑 `cargo generate-lockfile`）；本仓作为依赖被下游
+# 消费时不读本仓锁，1.83 可直接编译（已实测）。
+rust-version = "1.83"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -41,5 +51,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+# tokio 公共基线只带 sync（锁/通道）与 rt（spawn/JoinHandle）——所有 crate 都用到的下限。
+# 需要别的模块就在本 crate 的 tokio 行上按实际用法加特性，**不要回退到 "full"**：core 被 IDE
+# 宿主直接依赖，full 会把 net/signal/io-std 等用不到的模块强加给所有下游。对照表：
+# macros=#[tokio::test]/main、select!/join!；rt-multi-thread=多线程运行时（main/test 默认 flavor）；
+# time=timeout/sleep/interval；fs=异步文件；process=子进程；io-util=AsyncReadExt/AsyncWriteExt；
+# io-std=stdin/stdout。只给测试用的特性放 [dev-dependencies]，别进库依赖。
+tokio = { version = "1", features = ["sync", "rt"] }
 uuid = { version = "1", features = ["v4"] }
+
+# 工作区统一 lint（成员 crate 以 `[lints] workspace = true` 继承；ox-idea 与 agent-studio 是
+# 独立 workspace，各自维护）：
+# - unsafe_code = forbid：全仓目前零 unsafe，钉死——安全基线不靠自觉；
+# - unused_imports = deny：不留死导入，复制粘贴/重构残留直接编译失败而不是淹没在警告里。
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_imports = "deny"

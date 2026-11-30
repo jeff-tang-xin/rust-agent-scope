@@ -24,7 +24,7 @@ use agentscope_core::message::{ContentBlock, Msg, Role, Source};
 use agentscope_core::model::{ChatResponse, GenerateOptions, ToolChoice, ToolSchema, Usage};
 
 use crate::{
-    InputItem, OutputContentPart, OutputItem, ReasoningPart, ResponsesError, ResponsesRequest,
+    InputItem, OutputItem, ReasoningPart, ResponsesRequest,
     ResponsesResponse, ResponsesTool, ResponsesUsage,
 };
 

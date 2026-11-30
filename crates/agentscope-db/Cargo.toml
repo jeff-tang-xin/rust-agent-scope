@@ -1,9 +1,13 @@
 [package]
 name = "agentscope-db"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Database toolset for agentscope agents: read-only query (db_query, confirmation-free) and DML/DDL (db_dml, HITL-confirmed) over configured connection profiles, shared by the studio and ox-idea apps"
-license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
 
 [dependencies]
 agentscope-core = { path = "../agentscope-core" }
