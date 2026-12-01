@@ -169,6 +169,14 @@ impl DocSnap {
 /// Receives the folders outside the project that servers want watched.
 pub type WatchRootsFn = dyn Fn(Vec<PathBuf>) + Send + Sync;
 
+/// Builds the compile request of a saved Java file: module root, classpath,
+/// source roots and the shadow output directory. `None` skips the pass.
+pub type ShadowRequestFn = dyn Fn(&Path) -> Option<java_service::CompileRequest> + Send + Sync;
+
+/// Producer name the shadow compiler publishes under: the UI shows it next to
+/// the diagnostic, so it must say what actually found the problem.
+pub const SHADOW_SOURCE: &str = "javac";
+
 pub struct LspManager {
     me: Weak<LspManager>,
     project_root: PathBuf,
@@ -197,6 +205,12 @@ pub struct LspManager {
     virtual_origins: Mutex<HashMap<String, ide_core::ServerId>>,
     /// Contents fetched for virtual URIs.
     virtual_docs: Mutex<HashMap<String, VirtualDocument>>,
+    /// javac as a second opinion over ECJ (see [`java_service`]).
+    java_shadow: RwLock<Option<Arc<java_service::orchestrator::ShadowScheduler>>>,
+    shadow_request: RwLock<Option<Arc<ShadowRequestFn>>>,
+    /// Files the shadow producer last published for: a later round that has
+    /// nothing to say about them must clear them, not leave them stale.
+    shadow_published: Mutex<HashSet<PathBuf>>,
 }
 
 /// Fetched virtual documents kept before the cache is reset.
@@ -362,31 +376,56 @@ impl LspManager {
         sink: SharedSink,
         launcher: Arc<dyn Launcher>,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|me| Self {
-            me: me.clone(),
-            project_root,
-            content_roots: RwLock::new(Vec::new()),
-            languages,
-            sink,
-            launcher,
-            runtime: runtime_handle(),
-            servers: Mutex::new(Vec::new()),
-            docs: Mutex::new(HashMap::new()),
-            apply_edit_hook: RwLock::new(None),
-            applied_edits: tokio::sync::broadcast::channel(64).0,
-            config_hook: RwLock::new(None),
-            prepare_hook: RwLock::new(None),
-            servers_hook: RwLock::new(None),
-            candidates_hook: RwLock::new(None),
-            excludes_hook: RwLock::new(None),
-            watch_roots_hook: RwLock::new(None),
-            shutting_down: AtomicBool::new(false),
-            execution_allowed: AtomicBool::new(true),
-            java_usages_warned: AtomicBool::new(false),
-            configuration_cache: Arc::new(Mutex::new(Default::default())),
-            shown_messages: Mutex::new(HashSet::new()),
-            virtual_origins: Mutex::new(HashMap::new()),
-            virtual_docs: Mutex::new(HashMap::new()),
+        Arc::new_cyclic(|me: &std::sync::Weak<LspManager>| {
+            // Wrap the sink so every ECJ publication also reaches the shadow
+            // compiler: it needs jdtls's verdict on each file to know which of
+            // its own errors jdtls missed. Cheap: diagnostics are rare events.
+            let forward = sink;
+            let sink: SharedSink = {
+                let me = me.clone();
+                Arc::new(move |event: ide_core::IdeEvent| {
+                    // Only another producer's verdict counts as ECJ's opinion:
+                    // feeding javac's own publication back in would make it
+                    // compare against itself.
+                    if let ide_core::IdeEvent::Diagnostics { path, items, source } = &event
+                        && source != SHADOW_SOURCE
+                        && let Some(manager) = me.upgrade()
+                        && let Some(shadow) = manager.java_shadow.read().clone()
+                    {
+                        shadow.runner().note_ecl(path.to_path_buf(), items.clone());
+                    }
+                    forward.emit(event);
+                }) as SharedSink
+            };
+            Self {
+                me: me.clone(),
+                project_root,
+                content_roots: RwLock::new(Vec::new()),
+                languages,
+                sink,
+                launcher,
+                runtime: runtime_handle(),
+                servers: Mutex::new(Vec::new()),
+                docs: Mutex::new(HashMap::new()),
+                apply_edit_hook: RwLock::new(None),
+                applied_edits: tokio::sync::broadcast::channel(64).0,
+                config_hook: RwLock::new(None),
+                prepare_hook: RwLock::new(None),
+                servers_hook: RwLock::new(None),
+                candidates_hook: RwLock::new(None),
+                excludes_hook: RwLock::new(None),
+                watch_roots_hook: RwLock::new(None),
+                shutting_down: AtomicBool::new(false),
+                execution_allowed: AtomicBool::new(true),
+                java_usages_warned: AtomicBool::new(false),
+                configuration_cache: Arc::new(Mutex::new(Default::default())),
+                shown_messages: Mutex::new(HashSet::new()),
+                virtual_origins: Mutex::new(HashMap::new()),
+                virtual_docs: Mutex::new(HashMap::new()),
+                java_shadow: RwLock::new(None),
+                shadow_request: RwLock::new(None),
+                shadow_published: Mutex::new(HashSet::new()),
+            }
         })
     }
 
@@ -985,6 +1024,9 @@ impl LspManager {
         if d.text.as_str() != text {
             Arc::make_mut(&mut d.text).set(text);
         }
+        // Snapshot before the lock is released: the shadow pass needs the path
+        // of the file that was saved, not the whole document state.
+        let java_path = (d.language.as_str() == "java").then(|| d.path.clone());
         for a in &d.servers {
             let Some(run) = a.server.running() else { continue };
             if a.opened_gen != Some(run.generation) {
@@ -1002,6 +1044,9 @@ impl LspManager {
         drop(docs);
         self.schedule_pull(doc, None, Duration::ZERO);
         self.pull_dependents(doc);
+        if let Some(path) = java_path {
+            self.schedule_shadow(path);
+        }
     }
 
     pub fn did_close(&self, doc: DocId) {
@@ -3058,6 +3103,90 @@ impl LspManager {
         *self.apply_edit_hook.write() = Some(Arc::from(hook));
     }
 
+    // ---- Java shadow compiler (javac as a second opinion over ECJ) ----
+
+    /// Installs the shadow compiler. `None` turns the second opinion off.
+    pub fn set_java_shadow(&self, scheduler: Option<Arc<java_service::orchestrator::ShadowScheduler>>) {
+        *self.java_shadow.write() = scheduler;
+        self.shadow_published.lock().clear();
+    }
+
+    pub fn java_shadow_enabled(&self) -> bool {
+        self.java_shadow.read().is_some()
+    }
+
+    /// Java service health as the shadow compiler sees it (`None` = disabled).
+    pub fn java_shadow_health(&self) -> Option<java_service::health::Health> {
+        self.java_shadow.read().as_ref().map(|scheduler| scheduler.runner().health())
+    }
+
+    /// Supplies the compile request for a saved Java file.
+    pub fn set_shadow_request_hook(&self, hook: Arc<ShadowRequestFn>) {
+        *self.shadow_request.write() = Some(hook);
+    }
+
+    /// Queues a shadow pass after a Java file was saved.
+    fn schedule_shadow(&self, path: PathBuf) {
+        let Some(scheduler) = self.java_shadow.read().clone() else {
+            return;
+        };
+        let Some(hook) = self.shadow_request.read().clone() else {
+            return;
+        };
+        let Some(req) = hook(&path) else {
+            return;
+        };
+        let me = self.me.clone();
+        let publish: Arc<dyn Fn(java_service::orchestrator::ShadowRound) + Send + Sync> =
+            Arc::new(move |round| {
+                if let Some(manager) = me.upgrade() {
+                    manager.publish_shadow(round);
+                }
+            });
+        scheduler.schedule(req, publish);
+    }
+
+    /// Publishes one arbitration round as the `javac` producer.
+    ///
+    /// Complementary by design: only the lines ECJ stayed silent on are pushed,
+    /// so the Problems list (a union of every producer) gains javac's view
+    /// without repeating what jdtls already shows. Files that had gaps before
+    /// and have none now are cleared explicitly.
+    fn publish_shadow(&self, round: java_service::orchestrator::ShadowRound) {
+        if round.timed_out {
+            // Partial output would silently drop real errors: keep the last
+            // complete round instead.
+            tracing::warn!("javac: timed out, keeping the previous shadow diagnostics");
+            return;
+        }
+        if !round.log_tail.is_empty() {
+            tracing::warn!("javac: {}", round.log_tail);
+        }
+        let mut previous = self.shadow_published.lock();
+        let fresh: HashSet<PathBuf> = round.gaps.iter().map(|file| file.path.clone()).collect();
+        for path in previous.difference(&fresh).cloned().collect::<Vec<_>>() {
+            self.sink.emit(ide_core::IdeEvent::Diagnostics {
+                path: path.into(),
+                source: SHADOW_SOURCE.into(),
+                items: Vec::new(),
+            });
+        }
+        for file in round.gaps {
+            self.sink.emit(ide_core::IdeEvent::Diagnostics {
+                path: file.path.into(),
+                source: SHADOW_SOURCE.into(),
+                items: file.items,
+            });
+        }
+        *previous = fresh;
+        tracing::debug!(
+            "javac: {} ({:?}), {} file(s) with gaps",
+            round.split.summary(),
+            round.duration,
+            self.shadow_published.lock().len()
+        );
+    }
+
     /// Emits every server's current diagnostics again: a UI that (re)loaded
     /// after they were published has missed those events.
     pub fn resend_diagnostics(&self) {
@@ -3234,5 +3363,134 @@ mod code_action_tests {
         assert!(!source_actions_only(&kinds(&["quickfix"])));
         assert!(!source_actions_only(&kinds(&["source.organizeImports", "refactor"])));
         assert!(!source_actions_only(&kinds(&["sourcefoo"])));
+    }
+}
+
+#[cfg(test)]
+mod shadow_publish_tests {
+    use super::*;
+    use crate::java_service::orchestrator::{ShadowConfig, ShadowRunner, ShadowScheduler};
+    use crate::java_service::{CheckOutcome, CompileRequest, DiagnosticProvider, FileDiagnostics};
+    use ide_core::IdeEvent;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    type Events = Arc<Mutex<Vec<IdeEvent>>>;
+
+    /// Hands out scripted outcomes, one per pass, in order.
+    struct Scripted(StdMutex<Vec<Vec<FileDiagnostics>>>);
+
+    impl DiagnosticProvider for Scripted {
+        fn id(&self) -> &'static str {
+            SHADOW_SOURCE
+        }
+
+        fn check<'a>(
+            &'a self,
+            _req: CompileRequest,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = IdeResult<CheckOutcome>> + Send + 'a>> {
+            let files = self.0.lock().ok().and_then(|mut script| {
+                if script.is_empty() {
+                    None
+                } else {
+                    Some(script.remove(0))
+                }
+            });
+            Box::pin(async move { Ok(CheckOutcome { files: files.unwrap_or_default(), ..CheckOutcome::default() }) })
+        }
+    }
+
+    fn error_at(line: u32, message: &str) -> ide_core::Diagnostic {
+        ide_core::Diagnostic {
+            range: Range::new(Pos::new(line, 0), Pos::new(line, 8)),
+            severity: ide_core::Severity::Error,
+            message: message.to_owned(),
+            source: Some(SHADOW_SOURCE.into()),
+            code: None,
+            unnecessary: false,
+            deprecated: false,
+            server: None,
+        }
+    }
+
+    fn manager_with(script: Vec<Vec<FileDiagnostics>>) -> (Arc<LspManager>, Events, Arc<ShadowScheduler>) {
+        let events: Events = Arc::default();
+        let sink: SharedSink = {
+            let events = events.clone();
+            Arc::new(move |event| {
+                events.lock().push(event);
+            })
+        };
+        let languages = Arc::new(LanguageRegistry::from_configs(Vec::new()));
+        let manager = LspManager::new(PathBuf::from("C:/proj"), languages, sink);
+        let runner = Arc::new(ShadowRunner::new(
+            Arc::new(Scripted(StdMutex::new(script))),
+            java_service::health::Monitor::new(java_service::health::Policy::default()),
+            ShadowConfig { debounce: Duration::from_millis(5), max_sources: 200 },
+        ));
+        let scheduler = Arc::new(ShadowScheduler::new(runner, tokio::runtime::Handle::current()));
+        manager.set_java_shadow(Some(scheduler.clone()));
+        manager.set_shadow_request_hook(Arc::new(|_path: &Path| Some(CompileRequest::default())));
+        (manager, events, scheduler)
+    }
+
+    /// The `javac`-produced diagnostics currently in the sink, last one per file.
+    fn published(events: &Events) -> Vec<(PathBuf, Vec<String>)> {
+        events
+            .lock()
+            .iter()
+            .filter_map(|event| match event {
+                IdeEvent::Diagnostics { path, source, items } if source == SHADOW_SOURCE => {
+                    Some((path.to_path_buf(), items.iter().map(|item| item.message.clone()).collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_javac_only_error_is_published_under_its_own_producer() {
+        let source = PathBuf::from("C:/proj/src/A.java");
+        let (manager, events, scheduler) = manager_with(vec![vec![FileDiagnostics {
+            path: source.clone(),
+            items: vec![error_at(3, "cannot find symbol")],
+        }]]);
+        // jdtls published this file and found nothing: that is an opinion.
+        scheduler.runner().note_ecl(source.clone(), Vec::new());
+        manager.schedule_shadow(source.clone());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(published(&events), vec![(source, vec!["cannot find symbol".to_owned()])]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_clean_pass_clears_the_published_errors() {
+        let source = PathBuf::from("C:/proj/src/A.java");
+        let (manager, events, scheduler) = manager_with(vec![
+            vec![FileDiagnostics { path: source.clone(), items: vec![error_at(3, "cannot find symbol")] }],
+            vec![FileDiagnostics { path: source.clone(), items: Vec::new() }],
+        ]);
+        scheduler.runner().note_ecl(source.clone(), Vec::new());
+        manager.schedule_shadow(source.clone());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        manager.schedule_shadow(source.clone());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let published = published(&events);
+        assert_eq!(published.len(), 2, "one publish per round");
+        assert_eq!(published[1].1, Vec::<String>::new(), "the error is cleared, not left stale");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_round_without_a_jdtls_baseline_publishes_nothing() {
+        let source = PathBuf::from("C:/proj/src/A.java");
+        let (manager, events, _scheduler) = manager_with(vec![vec![FileDiagnostics {
+            path: source.clone(),
+            items: vec![error_at(3, "cannot find symbol")],
+        }]]);
+        manager.schedule_shadow(source.clone());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(published(&events).is_empty(), "no ECJ opinion, nothing to complement");
     }
 }
