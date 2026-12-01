@@ -5,7 +5,15 @@ import { getAction, executeAction } from "@/platform/actions";
 import { BarButton, Button, IconButton, Popup, T } from "@/ui";
 import { downloadJdkActions } from "@/platform/jdk";
 import { relativePath, useProject } from "@/platform/project";
-import { STATUS_LABEL, restartServer, servedByOther, serversSummary, useServers } from "./servers";
+import {
+  STATUS_LABEL,
+  refreshJavaHealth,
+  restartServer,
+  servedByOther,
+  serversSummary,
+  useJavaHealth,
+  useServers,
+} from "./servers";
 import styles from "./ServerStatus.module.css";
 import { tx } from "@/platform/i18n";
 
@@ -16,6 +24,13 @@ export function ServerStatus() {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
   const summary = serversSummary(servers);
+  const health = useJavaHealth((s) => s.health);
+  const openPanel = () => {
+    setOpen((v) => {
+      if (!v) void refreshJavaHealth();
+      return !v;
+    });
+  };
   // features/tools owns installing; without it, fall back to the manual hint text.
   const canInstall = !!getAction("tools.install");
   if (!summary) return null;
@@ -26,7 +41,7 @@ export function ServerStatus() {
         aria-expanded={open}
         aria-label={tx`Language servers: ${summary.text}`}
         tooltip="Language servers"
-        onClick={() => setOpen((v) => !v)}
+        onClick={openPanel}
       >
         <span className={clsx(styles.dot, styles[summary.tone])} aria-hidden />
         {summary.text}
@@ -98,6 +113,9 @@ export function ServerStatus() {
                 )}
                 {s.message && (
                   <div className={clsx(styles.message, s.status === "missing" && styles.install)}>{s.message}</div>
+                )}
+                {s.name === "jdtls" && health && (
+                  <div className={clsx(styles.message, health.offersRestart && styles.install)}>{health.label}</div>
                 )}
               </div>
             );

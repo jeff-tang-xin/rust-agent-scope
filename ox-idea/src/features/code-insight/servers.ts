@@ -1,7 +1,7 @@
 /** Language server status: `lsp_servers` snapshot + `languageServer` / `languageServerRemoved` events. */
 import { getAction } from "@/platform/actions";
 import { create } from "zustand";
-import type { ServerId, ServerInfo, ServerStatus } from "@/bindings";
+import type { JavaShadowHealth, ServerId, ServerInfo, ServerStatus } from "@/bindings";
 import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { notifications } from "@/workbench/contributions";
@@ -20,6 +20,26 @@ interface ServersState {
 }
 
 export const useServers = create<ServersState>(() => ({ servers: new Map() }));
+
+/**
+ * Health of the Java service as the shadow compiler (javac as a second opinion
+ * over ECJ) sees it: `null` without a JDK, else a state that may offer a restart.
+ * Read when the popup opens — the shadow compiler runs without pushing events.
+ */
+export const useJavaHealth = create<{ health: JavaShadowHealth | null }>(() => ({ health: null }));
+
+export async function refreshJavaHealth() {
+  if (!useProject.getState().project) {
+    useJavaHealth.setState({ health: null });
+    return;
+  }
+  if (!isTauri()) return;
+  try {
+    useJavaHealth.setState({ health: await call(commands.javaShadowHealth()) });
+  } catch {
+    // No project / backend not ready: keep the last value.
+  }
+}
 
 const notifiedMissing = new Set<string>();
 
