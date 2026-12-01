@@ -16,6 +16,7 @@ mod file_watch;
 mod go_scope;
 mod handler;
 mod inspect;
+pub mod java_service;
 pub mod jdtls;
 mod launch;
 mod library_source;
