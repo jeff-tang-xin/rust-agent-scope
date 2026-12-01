@@ -246,6 +246,44 @@ fn severity_class(severity: Severity) -> u8 {
     }
 }
 
+/// Errors javac reports on lines where ECJ reported no error: exactly the
+/// gaps that jdtls misses.
+///
+/// This is what a *complementary* publication pushes as its own producer: the
+/// Problems list shows the union of every producer, so publishing only the
+/// lines ECJ stayed silent on fills the hole without duplicating anything.
+/// Lines ECJ already calls an error are left to jdtls (its wording is the one
+/// the user has been reading all along), and a line ECJ calls a warning while
+/// javac calls it fatal *is* a gap worth surfacing.
+pub fn javac_gaps(javac_files: &[FileDiagnostics], ecl: &[FileDiagnostics]) -> Vec<FileDiagnostics> {
+    let ecl_errors: HashMap<&Path, std::collections::HashSet<u32>> = ecl
+        .iter()
+        .map(|file| {
+            let lines =
+                file.items.iter().filter(|item| item.severity == Severity::Error).map(|item| item.range.start.line);
+            (file.path.as_path(), lines.collect())
+        })
+        .collect();
+    let mut out = Vec::new();
+    for file in javac_files {
+        let Some(known) = ecl_errors.get(file.path.as_path()) else {
+            // ECJ has no opinion on this file at all; publishing javac's view
+            // would duplicate whatever ECJ says once it catches up.
+            continue;
+        };
+        let items: Vec<Diagnostic> = file
+            .items
+            .iter()
+            .filter(|item| item.severity == Severity::Error && !known.contains(&item.range.start.line))
+            .cloned()
+            .collect();
+        if !items.is_empty() {
+            out.push(FileDiagnostics { path: file.path.clone(), items });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +409,33 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].path, PathBuf::from("src/A.java"));
         assert_eq!(merged[1].path, PathBuf::from("src/B.java"));
+    }
+
+    #[test]
+    fn javac_gaps_only_carry_lines_ecj_stayed_silent_on() {
+        let javac = vec![file(
+            "src/A.java",
+            vec![
+                err(1, "agreed"),
+                err(5, "ecj missed this"),
+                err(7, "ecj made this a warning"),
+                warn(3, "javac warning"),
+            ],
+        )];
+        let ecl = vec![file("src/A.java", vec![err(1, "agreed"), warn(7, "ecj says warning")])];
+        let gaps = javac_gaps(&javac, &ecl);
+        assert_eq!(gaps.len(), 1);
+        let items = &gaps[0].items;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0].range.start.line, 5);
+        assert_eq!(items[1].range.start.line, 7);
+        assert!(items.iter().all(|item| item.severity == Severity::Error), "warnings are never gaps");
+    }
+
+    #[test]
+    fn javac_gaps_skip_files_jdtls_never_published() {
+        let javac = vec![file("src/A.java", vec![err(3, "boom")])];
+        let gaps = javac_gaps(&javac, &[]);
+        assert!(gaps.is_empty(), "no ECJ opinion means no baseline to call it a gap");
     }
 }

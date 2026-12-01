@@ -34,8 +34,13 @@ impl Default for ShadowConfig {
 pub struct ShadowRound {
     /// Monotonic trigger id; a later round supersedes an earlier one.
     pub generation: u64,
-    /// Diagnostics to publish for the files javac checked (javac ∪ ECJ).
-    pub files: Vec<FileDiagnostics>,
+    /// What the shadow producer publishes: javac errors on lines ECJ stayed
+    /// silent on (a complementary publication — the Problems list already
+    /// shows jdtls, so repeating its lines would only duplicate them).
+    pub gaps: Vec<FileDiagnostics>,
+    /// Full arbitration (javac wins clashes, ECJ-only items kept) for the
+    /// single-truth-source mode, where jdtls's own publication is suppressed.
+    pub merged: Vec<FileDiagnostics>,
     pub split: shadow::SplitReport,
     pub health: health::Health,
     pub log_tail: String,
@@ -128,11 +133,13 @@ impl ShadowRunner {
         if suspect {
             tracing::warn!("javac/ECJ diagnostics disagree ({}): {}", req.root.display(), split.summary());
         }
-        let files = shadow::merge(&outcome.files, &ecl);
+        let merged = shadow::merge(&outcome.files, &ecl);
+        let gaps = shadow::javac_gaps(&outcome.files, &ecl);
         let stale = self.state.lock().map(|state| state.generation != generation).unwrap_or(true);
         Ok(ShadowRound {
             generation,
-            files,
+            gaps,
+            merged,
             split,
             health,
             log_tail: outcome.log_tail,
@@ -159,6 +166,72 @@ impl ShadowRunner {
     /// Whether a file has an ECJ opinion (even a clean one) right now.
     pub fn has_ecl_opinion(&self, path: &std::path::Path) -> bool {
         self.state.lock().map(|state| state.ecl.contains_key(path)).unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Pending {
+    seq: u64,
+    cancel: CancellationToken,
+}
+
+/// Debounces saves into shadow passes: a burst of saves schedules one javac
+/// run, and a newer save cancels the pass already running (its result would
+/// describe an older document state).
+pub struct ShadowScheduler {
+    runner: Arc<ShadowRunner>,
+    handle: tokio::runtime::Handle,
+    debounce: Duration,
+    pending: Arc<Mutex<HashMap<std::path::PathBuf, Pending>>>,
+}
+
+impl ShadowScheduler {
+    pub fn new(runner: Arc<ShadowRunner>, handle: tokio::runtime::Handle) -> Self {
+        let debounce = runner.config().debounce;
+        Self { runner, handle, debounce, pending: Arc::default() }
+    }
+
+    pub fn runner(&self) -> &Arc<ShadowRunner> {
+        &self.runner
+    }
+
+    /// Schedules one pass for `req` after the debounce window. `publish` gets
+    /// the round to push as diagnostics; stale rounds are never published.
+    pub fn schedule(&self, req: CompileRequest, publish: Arc<dyn Fn(ShadowRound) + Send + Sync>) {
+        let root = req.root.clone();
+        let (seq, cancel) = {
+            let mut pending = match self.pending.lock() {
+                Ok(pending) => pending,
+                Err(_) => return,
+            };
+            let entry = pending.entry(root.clone()).or_default();
+            entry.seq += 1;
+            // The previous pass (queued or running) is about a document state
+            // this save superseded; drop it rather than publish twice.
+            entry.cancel.cancel();
+            let token = CancellationToken::new();
+            entry.cancel = token.clone();
+            (entry.seq, token)
+        };
+        let runner = self.runner.clone();
+        let pending = self.pending.clone();
+        let debounce = self.debounce;
+        self.handle.spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(debounce) => {}
+            }
+            let latest = pending.lock().ok().and_then(|pending| pending.get(&root).map(|entry| entry.seq));
+            if latest != Some(seq) {
+                return;
+            }
+            match runner.run(req, &cancel).await {
+                Ok(round) if !round.stale => publish(round),
+                Ok(_) => tracing::debug!("javac: superseded round dropped"),
+                Err(_) if cancel.is_cancelled() => {}
+                Err(e) => tracing::warn!("javac shadow pass failed: {e}"),
+            }
+        });
     }
 }
 
@@ -230,9 +303,10 @@ mod tests {
         assert!(!round.stale);
         assert_eq!(round.split.matched, 1);
         assert_eq!(round.health, health::Health::Healthy);
-        assert_eq!(round.files.len(), 1);
-        assert_eq!(round.files[0].items.len(), 1, "the clash deduplicated");
-        assert_eq!(round.files[0].items[0].message, "javac: cannot find symbol");
+        assert_eq!(round.merged.len(), 1);
+        assert_eq!(round.merged[0].items.len(), 1, "the clash deduplicated");
+        assert_eq!(round.merged[0].items[0].message, "javac: cannot find symbol");
+        assert!(round.gaps.is_empty(), "ECJ already shows this line");
         assert!(!runner.health().offers_restart());
     }
 
@@ -248,25 +322,27 @@ mod tests {
         assert_eq!(round.split.ecl_only, 2);
         assert_eq!(round.health, health::Health::Suspect);
         assert!(round.health.offers_restart());
-        // The ECJ errors still show: they may be about a source root javac did
-        // not compile, and hiding them would hide real problems.
-        assert_eq!(round.files[0].items.len(), 2);
+        // ECJ's own errors already reach the user through jdtls; the shadow
+        // producer has nothing to add here.
+        assert!(round.gaps.is_empty());
+        assert_eq!(round.merged[0].items.len(), 2);
         assert!(round.split.summary().contains("ECJ-only 2"), "{}", round.split.summary());
     }
 
     #[tokio::test]
-    async fn a_file_without_an_ecj_opinion_is_not_a_split() {
+    async fn a_file_without_an_ecj_opinion_publishes_nothing() {
         let runner = runner(a_file(vec![diag(3, Severity::Error, "javac: boom")]));
         runner.on_server_ready();
         let round = runner.run(request(), &CancellationToken::new()).await.unwrap();
         assert_eq!(round.split.files_compared, 0);
         assert_eq!(round.health, health::Health::Healthy);
-        assert_eq!(round.files[0].items.len(), 1, "javac's error still publishes");
+        assert!(round.gaps.is_empty(), "no ECJ baseline to call it a gap");
+        assert_eq!(round.merged[0].items.len(), 1, "javac's error still owns the merged view");
         assert!(!runner.has_ecl_opinion(std::path::Path::new("src/A.java")));
     }
 
     #[tokio::test]
-    async fn an_ecj_clean_verdict_for_a_javac_error_is_a_split() {
+    async fn an_ecj_clean_verdict_for_a_javac_error_is_published_as_a_gap() {
         let runner = runner(a_file(vec![diag(3, Severity::Error, "javac: boom")]));
         runner.on_server_ready();
         // ECJ published the file and said "no diagnostics" — the empty vector
@@ -275,6 +351,9 @@ mod tests {
         let round = runner.run(request(), &CancellationToken::new()).await.unwrap();
         assert_eq!(round.split.javac_only, 1);
         assert_eq!(round.health, health::Health::Suspect);
+        assert_eq!(round.gaps.len(), 1);
+        assert_eq!(round.gaps[0].items.len(), 1, "the error jdtls missed still reaches the user");
+        assert_eq!(round.gaps[0].items[0].message, "javac: boom");
     }
 
     #[tokio::test]
@@ -320,5 +399,73 @@ mod tests {
         // this asserts the cap does not panic and the round still completes.
         let round = runner.run(req, &CancellationToken::new()).await.unwrap();
         assert!(!round.stale);
+    }
+
+    /// Counts how many passes actually reached the provider.
+    struct Counting {
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+        outcome: CheckOutcome,
+    }
+
+    impl DiagnosticProvider for Counting {
+        fn id(&self) -> &'static str {
+            "javac"
+        }
+
+        fn check<'a>(
+            &'a self,
+            _req: CompileRequest,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = IdeResult<CheckOutcome>> + Send + 'a>> {
+            let runs = self.runs.clone();
+            let outcome = self.outcome.clone();
+            Box::pin(async move {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(outcome)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_of_saves_becomes_one_pass() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner = Arc::new(ShadowRunner::new(
+            Arc::new(Counting { runs: runs.clone(), outcome: CheckOutcome::default() }),
+            health::Monitor::new(health::Policy::default()),
+            ShadowConfig { debounce: Duration::from_millis(30), max_sources: 200 },
+        ));
+        let scheduler = ShadowScheduler::new(runner, tokio::runtime::Handle::current());
+        let published = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let publish = {
+            let published = published.clone();
+            Arc::new(move |round: ShadowRound| {
+                published.lock().unwrap().push(round.generation);
+            }) as Arc<dyn Fn(ShadowRound) + Send + Sync>
+        };
+        for _ in 0..3 {
+            scheduler.schedule(request(), publish.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "three saves, one javac run");
+        assert_eq!(published.lock().unwrap().len(), 1, "one round published");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_newer_save_supersedes_a_queued_pass() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner = Arc::new(ShadowRunner::new(
+            Arc::new(Counting { runs: runs.clone(), outcome: CheckOutcome::default() }),
+            health::Monitor::new(health::Policy::default()),
+            ShadowConfig { debounce: Duration::from_millis(500), max_sources: 200 },
+        ));
+        let scheduler = ShadowScheduler::new(runner, tokio::runtime::Handle::current());
+        let publish: Arc<dyn Fn(ShadowRound) + Send + Sync> = Arc::new(|_| {});
+        let first = scheduler.schedule(request(), publish.clone());
+        let _ = first;
+        // Second save lands before the first debounce window elapses.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        scheduler.schedule(request(), publish);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "only the latest save compiles");
     }
 }
