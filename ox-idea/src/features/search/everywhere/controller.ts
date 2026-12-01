@@ -38,6 +38,7 @@ import {
   type SeTab,
   type SectionId,
   type SectionState,
+  type SymbolItem,
 } from "./model";
 
 export interface SeDeps {

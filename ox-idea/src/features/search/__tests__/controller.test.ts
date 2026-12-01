@@ -173,7 +173,7 @@ describe("SeController", () => {
     c.run({ query: "ord", tab: "classes", includeNonProject: false, extra: {} });
     await flush();
     const items = last().sections.get("classes")!.items;
-    expect(items.map((i) => i.name)).toEqual(["OrderController", "OrderDto"]);
+    expect(items.map((i) => (i.kind === "symbol" ? i.name : i.key))).toEqual(["OrderController", "OrderDto"]);
     const lib = items[1]!;
     expect(lib.kind === "symbol" && lib.uri).toBe(
       "jar:file:///C:/Users/x/.m2/repository/demo-1.0.jar!/com/example/OrderDto.class",
