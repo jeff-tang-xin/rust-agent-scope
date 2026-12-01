@@ -825,6 +825,19 @@ export const commands = {
 	 *  waits for Java readiness (`ServiceReady` + quiescent import), not just LSP readiness.
 	 */
 	javaRestart: () => typedError<JavaRestartReport, IdeError>(__TAURI_INVOKE("java_restart")),
+	/**
+	 *  Health of the Java service as the shadow compiler sees it: `null` when javac
+	 *  is not installed (no JDK), otherwise a state the status bar may offer a
+	 *  jdtls restart for (`suspect` / `corrupt`).
+	 */
+	javaShadowHealth: () => typedError<{
+	/**  `starting` | `healthy` | `degraded` | `suspect` | `corrupt` | `down`. */
+	state: string,
+	/**  One line for the UI. */
+	label: string,
+	/**  The diagnostics of the two compilers disagree (or jdtls is down). */
+	offersRestart: boolean,
+} | null, IdeError>(__TAURI_INVOKE("java_shadow_health")),
 	/**  Starts a session owned by this window: its events (and those of child sessions) go here only. */
 	debugStart: (config: LaunchConfig) => typedError<DebugSessionId, IdeError>(__TAURI_INVOKE("debug_start", { config })),
 	debugSetBreakpoints: (path: string, breakpoints: Breakpoint[]) => typedError<BreakpointState[], IdeError>(__TAURI_INVOKE("debug_set_breakpoints", { path, breakpoints })),
@@ -5352,6 +5365,19 @@ export type JavaSettings = {
 	maven?: MavenSettings,
 	/**  Build Tools › Gradle. */
 	gradle?: GradleSettings,
+};
+
+/**
+ *  Hygiene for the status bar: how the Java service is doing, and whether the
+ *  UI may offer a restart.
+ */
+export type JavaShadowHealth = {
+	/**  `starting` | `healthy` | `degraded` | `suspect` | `corrupt` | `down`. */
+	state: string,
+	/**  One line for the UI. */
+	label: string,
+	/**  The diagnostics of the two compilers disagree (or jdtls is down). */
+	offersRestart: boolean,
 };
 
 /**  Java versions a vendor publishes. */

@@ -7,6 +7,7 @@ pub mod data_dirs;
 pub mod environment;
 mod formatter;
 mod java_runtime;
+pub mod java_shadow;
 mod kotlin_bridge;
 pub mod mcp;
 pub mod notebook;
@@ -23,6 +24,7 @@ pub mod rpc;
 pub mod shell_env;
 pub mod trust;
 
+pub use java_shadow::JavaShadowHealth;
 pub use project::{Project, apply_git_executable, apply_workspace_edit, history_retention};
 
 use ide_core::{CancellationToken, IdeError, IdeResult, RequestId, SharedSink};

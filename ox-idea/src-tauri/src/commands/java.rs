@@ -52,3 +52,16 @@ pub async fn java_build_workspace(
 ) -> IdeResult<ide_lsp::jdtls::JavaBuildStatus> {
     ide_host::ops::java::java_build_workspace(&state.host, window.label(), module, request).await
 }
+
+/// Health of the Java service as the shadow compiler sees it: `null` when javac
+/// is not installed (no JDK), otherwise a state the status bar may offer a
+/// jdtls restart for (`suspect` / `corrupt`).
+#[tauri::command]
+#[specta::specta]
+pub async fn java_shadow_health(
+    window: Window,
+    state: State<'_, AppState>,
+) -> IdeResult<Option<ide_host::JavaShadowHealth>> {
+    let project = state.host.project(window.label())?;
+    Ok(ide_host::java_shadow::health_of(&project))
+}

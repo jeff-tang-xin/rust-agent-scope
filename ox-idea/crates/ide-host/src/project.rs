@@ -600,6 +600,8 @@ impl Host {
         }
         self.insert_project(window, project.clone());
         project.lsp.prewarm_java_configuration();
+        // javac as a second opinion over ECJ (see `java_shadow`); off without a JDK.
+        crate::java_shadow::install(&project, &self.runtime);
         if let Some(bridge) = &project.kotlin_bridge {
             bridge.start(&self.runtime);
         }
@@ -1187,15 +1189,14 @@ fn index_roots(root: &Path, folders: Vec<PathBuf>) -> ide_index::IndexRoots {
 /// `~/.m2/repository`) and the Gradle module cache.
 fn jar_roots(root: &Path, settings: &ide_core::settings::Settings) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(repo) = ide_sdk::apply::maven_local_repository(root, settings)
-        .or_else(ide_build::maven::default_local_repo)
+    if let Some(repo) =
+        ide_sdk::apply::maven_local_repository(root, settings).or_else(ide_build::maven::default_local_repo)
         && repo.is_dir()
     {
         roots.push(repo);
     }
-    let gradle_home = std::env::var_os("GRADLE_USER_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".gradle")));
+    let gradle_home =
+        std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".gradle")));
     if let Some(cache) = gradle_home.map(|g| g.join("caches").join("modules-2").join("files-2.1"))
         && cache.is_dir()
     {
