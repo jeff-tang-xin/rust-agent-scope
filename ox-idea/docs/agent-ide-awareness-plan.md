@@ -8,15 +8,15 @@
 
 ## 一、原方案验收：改动 1–7 全部落地
 
-| 改动 | 原计划 | 落地位置（已核实） | 状态 |
-| ---- | ---- | ---- | ---- |
-| 1 环境简报 | 开局知环境 | `ide-host/src/ox_tools.rs`：`OxHostContext.project_brief`（按任务 cwd 挑最深匹配项目）→ `agentscope-acp/src/session.rs` 组装进 sys_prompt | ✅ |
-| 2 进程闭环 | 停得掉、看得见日志 | `ide-host/src/mcp/run/processes.rs`：`get_running_processes` / `stop_process`（按 runId 优雅终止）；`execute_run_configuration` 的 `fullOutputPath` 日志轮询打法已写进提示词「构建与运行」 | ✅ |
-| 3 能力地图 / 编辑器状态 / Problems | 眼 | `get_current_file`（含选区与光标）、`get_all_open_file_paths`、`get_file_problems` / `get_project_problems`；每轮 `IdeSnapshot` 注入（`AcpSession.ide_snapshot`，drive_turn 首轮用户消息首部） | ✅ |
-| 4 plan 模式 | 脑 | `HarnessAgentBuilder::enable_plan_mode` + `PlanModeMiddleware` 确定性拦截写操作；`session/set_config_option`（configId=`mode`）切换，`config_option_update` 通知同步 Composer 下拉 | ✅ |
-| 5 任务/进度 + Bug 统计 | 呈现 | `update_plan` 工具（session.rs）→ ACP `plan_update` 帧，ide-agent 渲染；bugs.json 约定在 sys_prompt（`.oxidea/agent/specs/<feature>/bugs.json`，open → fixing → fixed → closed） | ✅ |
-| 6 调试接入 | 手 | `ide-host/src/mcp/debug.rs`：`set_breakpoint` / `start_debug_session` / `get_debug_state` / `evaluate_expression` / `debug_control` / `stop_debug_session`（DAP 工具链，断点/变量/栈在 IDE 界面可见）；提示词给出标准链路 | ✅ |
-| 7 VCS 写操作 | 改 → 验证 → 提交 | `ide-host/src/mcp/vcs.rs`：`git_commit`、`git_branch`（走用户确认）；push 仍不做（不可逆外发） | ✅ |
+| 改动                               | 原计划             | 落地位置（已核实）                                                                                                                                                                                                        | 状态 |
+| ---------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| 1 环境简报                         | 开局知环境         | `ide-host/src/ox_tools.rs`：`OxHostContext.project_brief`（按任务 cwd 挑最深匹配项目）→ `agentscope-acp/src/session.rs` 组装进 sys_prompt                                                                                 | ✅   |
+| 2 进程闭环                         | 停得掉、看得见日志 | `ide-host/src/mcp/run/processes.rs`：`get_running_processes` / `stop_process`（按 runId 优雅终止）；`execute_run_configuration` 的 `fullOutputPath` 日志轮询打法已写进提示词「构建与运行」                                | ✅   |
+| 3 能力地图 / 编辑器状态 / Problems | 眼                 | `get_current_file`（含选区与光标）、`get_all_open_file_paths`、`get_file_problems` / `get_project_problems`；每轮 `IdeSnapshot` 注入（`AcpSession.ide_snapshot`，drive_turn 首轮用户消息首部）                            | ✅   |
+| 4 plan 模式                        | 脑                 | `HarnessAgentBuilder::enable_plan_mode` + `PlanModeMiddleware` 确定性拦截写操作；`session/set_config_option`（configId=`mode`）切换，`config_option_update` 通知同步 Composer 下拉                                        | ✅   |
+| 5 任务/进度 + Bug 统计             | 呈现               | `update_plan` 工具（session.rs）→ ACP `plan_update` 帧，ide-agent 渲染；bugs.json 约定在 sys_prompt（`.oxidea/agent/specs/<feature>/bugs.json`，open → fixing → fixed → closed）                                          | ✅   |
+| 6 调试接入                         | 手                 | `ide-host/src/mcp/debug.rs`：`set_breakpoint` / `start_debug_session` / `get_debug_state` / `evaluate_expression` / `debug_control` / `stop_debug_session`（DAP 工具链，断点/变量/栈在 IDE 界面可见）；提示词给出标准链路 | ✅   |
+| 7 VCS 写操作                       | 改 → 验证 → 提交   | `ide-host/src/mcp/vcs.rs`：`git_commit`、`git_branch`（走用户确认）；push 仍不做（不可逆外发）                                                                                                                            | ✅   |
 
 ## 二、超出原方案的部分（按主题）
 
