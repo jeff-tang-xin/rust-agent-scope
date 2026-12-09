@@ -18,9 +18,11 @@
 
 pub mod datasource;
 pub mod oxidea_skill;
+pub mod profile;
 pub mod protocol;
 pub mod rpc;
 pub mod session;
+mod sys_prompt;
 
 use agentscope_core::Tool;
 use serde_json::{json, Value};
@@ -223,13 +225,17 @@ impl RpcError {
     }
 }
 
-/// 分发一个入站 ACP 请求。
-async fn handle_request(
+/// 分发一个入站 ACP 请求。`conn` 以 `Arc` 传入：`session/prompt` 要把连接交给
+/// 跨 turn 存活的子智能体事件转发任务（`RpcConn` 持写端锁，不可 Clone）。
+async fn handle_request<W>(
     hub: &AcpSessionHub,
-    conn: &RpcConn<impl AsyncWrite + Unpin + Send + 'static>,
+    conn: &Arc<RpcConn<W>>,
     method: &str,
     params: Value,
-) -> Result<Value, RpcError> {
+) -> Result<Value, RpcError>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     match method {
         "initialize" => Ok(protocol::initialize_result()),
         "authenticate" => {
@@ -245,7 +251,7 @@ async fn handle_request(
         "session/load" => hub.load_session(params).await,
         // 用户切换 Code/Plan 模式（Composer 模式下拉）：plan 态由用户手动开启，
         // agent 不自行进入；切换幂等，响应带更新后的 configOptions。
-        "session/set_config_option" => hub.set_config_option(params, conn).await,
+        "session/set_config_option" => hub.set_config_option(params, conn.as_ref()).await,
         other => Err(RpcError::method_not_found(other)),
     }
 }

@@ -6,6 +6,7 @@
 
 use agentscope_core::message::Source;
 use agentscope_core::ContentBlock;
+use agentscope_harness::{SubagentEvent, SubagentState};
 use serde_json::{json, Value};
 
 use crate::RpcError;
@@ -43,15 +44,16 @@ pub fn initialize_result() -> Value {
 /// `commands` 是可斜杠调用的 skill 清单（availableCommands 条目，source=skill）：
 /// ide-agent 的 on_setup 把它转成 `available_commands_update`，前端 `/` 面板
 /// 的 Skills 分组才有数据——磁盘扫描 + 宿主专属内置，由装配方算好传入。
-pub fn new_session_result(session_id: &str, commands: &[Value]) -> Value {
-    // promptCapabilities：image 声明接受图片输入（ide-agent 据此放行贴图，
-    // 否则 "This agent can't read images." 直接拒绝）；embeddedContext 声明
-    // 接受内嵌文件（@ 引用的文件内容随 prompt 到达，见 content_blocks）。
+/// `supports_images` 反映当前模型（profile）的图片能力；initialize 级声明保持
+/// true——贴图放行不拦，图片块由模型包装器在到达模型前处理（`profile::ProfileModel`）。
+pub fn new_session_result(session_id: &str, commands: &[Value], supports_images: bool) -> Value {
+    // promptCapabilities：embeddedContext 声明接受内嵌文件（@ 引用的文件内容随
+    // prompt 到达，见 content_blocks）。
     let mut result = json!({
         "sessionId": session_id,
         "agentCapabilities": {
             "loadSession": true,
-            "promptCapabilities": { "image": true, "embeddedContext": true },
+            "promptCapabilities": { "image": supports_images, "embeddedContext": true },
             "_meta": { "/oxidea/steer": true },
         },
     });
@@ -87,17 +89,38 @@ pub fn mode_config_options(plan_active: bool) -> Value {
     }])
 }
 
-/// `session/new` / `session/load` 响应（带 mode configOption，`plan_active`
-/// 反映恢复会话的真实 plan 态；`commands` 见 [`new_session_result`]）。
-pub fn session_result(session_id: &str, plan_active: bool, commands: &[Value]) -> Value {
-    let mut result = new_session_result(session_id, commands);
-    result["configOptions"] = mode_config_options(plan_active);
+/// `session/new` / `session/load` 响应：configOptions = mode 下拉 + `extra_options`
+/// （profile 构造的 model / thought_level 下拉，见 `profile::model_config_option`）；
+/// `plan_active` 反映恢复会话的真实 plan 态；`commands` / `supports_images` 见
+/// [`new_session_result`]。
+pub fn session_result(
+    session_id: &str,
+    plan_active: bool,
+    extra_options: &[Value],
+    supports_images: bool,
+    commands: &[Value],
+) -> Value {
+    let mut result = new_session_result(session_id, commands, supports_images);
+    let mut options = mode_config_options(plan_active);
+    if let Some(list) = options.as_array_mut() {
+        list.extend(extra_options.iter().cloned());
+    }
+    result["configOptions"] = options;
     result
 }
 
-/// 解析 `session/set_config_option`：只认 mode 选项（configId=="mode"，
-/// value ∈ code/plan）。ide-agent 转发时会补 `type: "id"` 标签，这里不校验。
-pub fn parse_set_config_option(params: &Value) -> Result<(String, String), RpcError> {
+/// `session/set_config_option` 的目标：mode（code / plan）、model（profile id）、
+/// thought_level（当前 profile 的档位 id）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigOptionKind {
+    Mode(String),
+    Model(String),
+    ThoughtLevel(String),
+}
+
+/// 解析 `session/set_config_option`：configId ∈ mode / model / thought_level，mode 的
+/// value 只认 code/plan。ide-agent 转发时会补 `type: "id"` 标签，这里不校验。
+pub fn parse_set_config_option(params: &Value) -> Result<(String, ConfigOptionKind), RpcError> {
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -107,23 +130,38 @@ pub fn parse_set_config_option(params: &Value) -> Result<(String, String), RpcEr
     let config_id = params
         .get("configId")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    if config_id != "mode" {
-        return Err(RpcError::invalid_params(format!(
-            "未知配置项: {config_id}（仅支持 mode）"
-        )));
-    }
+        .unwrap_or_default()
+        .to_owned();
     let value = params
         .get("value")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    if value != "code" && value != "plan" {
-        return Err(RpcError::invalid_params(format!(
-            "未知模式: {value}（code / plan）"
-        )));
-    }
-    Ok((session_id, value))
+    let non_empty = |what: &str| -> Result<String, RpcError> {
+        if value.trim().is_empty() {
+            Err(RpcError::invalid_params(format!("{what} 的 value 不能为空")))
+        } else {
+            Ok(value.clone())
+        }
+    };
+    let kind = match config_id.as_str() {
+        "mode" => {
+            if value != "code" && value != "plan" {
+                return Err(RpcError::invalid_params(format!(
+                    "未知模式: {value}（code / plan）"
+                )));
+            }
+            ConfigOptionKind::Mode(value)
+        }
+        "model" => ConfigOptionKind::Model(non_empty("model（profile id）")?),
+        "thought_level" => ConfigOptionKind::ThoughtLevel(non_empty("thought_level（档位 id）")?),
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "未知配置项: {other}（支持 mode / model / thought_level）"
+            )))
+        }
+    };
+    Ok((session_id, kind))
 }
 
 /// 模式变化通知（`config_option_update`）：agent 侧切换后推给 client，前端
@@ -198,6 +236,38 @@ pub fn plan_update_markdown_frame(session_id: &str, markdown: &str) -> Value {
 /// `session/update` 通知帧（外层）。
 fn update_frame(session_id: &str, update: Value) -> Value {
     json!({ "sessionId": session_id, "update": update })
+}
+
+/// 子智能体生命周期通知（`subagent_update`）：内置 agent 自己 spawn 的子智能体
+/// Started → Done / Failed / Cancelled，与外部 agent 的子智能体同一形态。
+///
+/// 字段契约对齐 ide-agent `timeline.rs` 的 `subagent_status`：`state.state` 取
+/// running / idle，idle 时看 `stopReason`（cancelled / error / 其它=完成），错误
+/// 文本取 `state.error.message`；`title` / `description` 供时间线卡片标签。
+/// 外层 `sessionId` 是父会话（卡片落在父时间线），`update.sessionId` 是子会话
+/// （子时间线按它归属，`agent_read_timeline` 的 `subagent` 参数同名）。
+pub fn subagent_update_frame(parent_session_id: &str, event: &SubagentEvent) -> Value {
+    let (state, stop_reason, error) = match event.state {
+        SubagentState::Started => ("running", None, None),
+        SubagentState::Done => ("idle", Some("end_turn"), None),
+        SubagentState::Failed => ("idle", Some("error"), event.error.as_deref()),
+        SubagentState::Cancelled => ("idle", Some("cancelled"), None),
+    };
+    let mut state_obj = json!({ "state": state });
+    if let Some(reason) = stop_reason {
+        state_obj["stopReason"] = json!(reason);
+    }
+    if let Some(message) = error {
+        state_obj["error"] = json!({ "message": message });
+    }
+    let update = json!({
+        "sessionUpdate": "subagent_update",
+        "sessionId": event.session_id,
+        "title": event.label.as_deref().unwrap_or(event.agent_id.as_str()),
+        "description": format!("agent_key: {}", event.key),
+        "state": state_obj,
+    });
+    update_frame(parent_session_id, update)
 }
 
 /// agent 文本增量（流式回复）。
@@ -582,7 +652,7 @@ mod tests {
 
     #[test]
     fn new_session_declares_embedded_context() {
-        let v = new_session_result("s1", &[]);
+        let v = new_session_result("s1", &[], true);
         assert_eq!(v["agentCapabilities"]["promptCapabilities"]["embeddedContext"], json!(true));
     }
 
@@ -592,13 +662,13 @@ mod tests {
             json!({ "name": "oxidea-usage", "description": "OXidea 操作指南", "source": "skill" }),
             json!({ "name": "spec-workflow", "description": "spec 文档生命周期", "source": "skill" }),
         ];
-        let v = new_session_result("s1", &commands);
+        let v = new_session_result("s1", &commands, true);
         let listed = v["availableCommands"].as_array().expect("availableCommands 缺失");
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0]["name"], "oxidea-usage");
         assert_eq!(listed[0]["source"], "skill");
         // 空清单不声明该字段（ide-agent on_setup 对缺失字段直接跳过）。
-        assert!(new_session_result("s2", &[]).get("availableCommands").is_none());
+        assert!(new_session_result("s2", &[], false).get("availableCommands").is_none());
     }
 
     #[test]
@@ -671,5 +741,39 @@ mod tests {
         assert_eq!(cwd, "/p");
         assert!(parse_load_session(&json!({ "cwd": "/p" })).is_err());
         assert!(parse_load_session(&json!({ "sessionId": "s1" })).is_err());
+    }
+
+    #[test]
+    fn subagent_update_frame_matches_timeline_contract() {
+        let event = |state, error| SubagentEvent {
+            key: "agent:general-purpose:abc".to_owned(),
+            agent_id: "general-purpose".to_owned(),
+            session_id: "child".to_owned(),
+            label: None,
+            state,
+            error,
+        };
+        // 外层 sessionId = 父会话；update.sessionId = 子会话（timeline.rs subagent_status 契约）。
+        let started = subagent_update_frame("parent", &event(SubagentState::Started, None));
+        assert_eq!(started["sessionId"], "parent");
+        assert_eq!(started["update"]["sessionUpdate"], "subagent_update");
+        assert_eq!(started["update"]["sessionId"], "child");
+        assert_eq!(started["update"]["title"], "general-purpose");
+        assert_eq!(started["update"]["state"], json!({ "state": "running" }));
+
+        let failed = subagent_update_frame(
+            "parent",
+            &event(SubagentState::Failed, Some("boom".to_owned())),
+        );
+        assert_eq!(
+            failed["update"]["state"],
+            json!({ "state": "idle", "stopReason": "error", "error": { "message": "boom" } })
+        );
+
+        let cancelled = subagent_update_frame("parent", &event(SubagentState::Cancelled, None));
+        assert_eq!(cancelled["update"]["state"]["stopReason"], "cancelled");
+
+        let done = subagent_update_frame("parent", &event(SubagentState::Done, None));
+        assert_eq!(done["update"]["state"], json!({ "state": "idle", "stopReason": "end_turn" }));
     }
 }

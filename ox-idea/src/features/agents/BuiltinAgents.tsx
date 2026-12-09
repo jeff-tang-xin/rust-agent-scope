@@ -1,10 +1,13 @@
 /** Built-in launch settings; each executable is staged independently until Apply. */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentProvider } from "@/bindings";
 import { tx, useTxTemplate } from "@/platform/i18n";
 import clsx from "clsx";
 import { Icon, IconButton, Input, List, Select, Spinner, T } from "@/ui";
 import { useSettingsForm } from "@/workbench/contributions";
+import { formatEnv, parseEnv, safeParseEnv } from "./agentEnv";
+import { assertSaveableProfiles } from "./modelProfiles";
+import { ModelProfiles } from "./ModelProfileEditor";
 import { providerIcon } from "./model";
 import type { CommandsBackend } from "./registry";
 import styles from "./BuiltinAgents.module.css";
@@ -94,8 +97,18 @@ function Details({
     return command === agent.defaultProgram ? "" : (command ?? "");
   });
   const envBase = formatEnv(agent.env);
+  // Text typed into a profile's JSON area that does not parse lives only in the editor;
+  // it reports it here, so Apply refuses instead of saving without it.
+  const unparsable = useRef<string | null>(null);
+  const onUnparsable = useCallback((message: string | null) => {
+    unparsable.current = message;
+  }, []);
   const env = form.useExternal(`agents.${agent.id}.env`, envBase, async (draft) => {
     const parsed = parseEnv(draft);
+    if (agent.id === "ox-hareness") {
+      assertSaveableProfiles(parsed);
+      if (unparsable.current) throw new Error(unparsable.current);
+    }
     await backend.setEnv(agent.id, parsed);
     await refresh();
     onChanged?.();
@@ -178,9 +191,7 @@ function Details({
         </p>
       )}
       {agent.id === "ox-hareness" && (
-        <>
-          <OxModelFields envText={env.value} onEnvChange={env.set} saving={env.saving} />
-        </>
+        <OxModelFields envText={env.value} onEnvChange={env.set} saving={env.saving} onUnparsable={onUnparsable} />
       )}
       {agent.commandReadOnlyReason !== "registry" && agent.commandReadOnlyReason !== "customAgent" && (
         <>
@@ -221,131 +232,65 @@ function Details({
   );
 }
 
-/** `NAME=value` pairs separated by `;` or new lines. */
-function parseEnv(text: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const raw of text.split(/[;\n]/)) {
-    const pair = raw.trim();
-    if (!pair) continue;
-    const eq = pair.indexOf("=");
-    const key = eq < 0 ? "" : pair.slice(0, eq).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(tx`Expected NAME=value: ${pair}`);
-    env[key] = pair.slice(eq + 1).trim();
-  }
-  return env;
-}
-
-const formatEnv = (env: Record<string, string>) =>
-  Object.entries(env)
-    .map(([k, v]) => `${k}=${v}`)
-    .join("; ");
-
-/** `AGENTSCOPE_*` env keys consumed by the in-process OX agent (`build_model` in agentscope-acp). */
+/** The OX agent's `AGENTSCOPE_*` env key that is not a model profile (`max_iters` in agentscope-acp). */
 const OX_ENV_KEYS = {
-  provider: "AGENTSCOPE_PROVIDER",
-  apiKey: "AGENTSCOPE_API_KEY",
-  model: "AGENTSCOPE_MODEL",
-  baseUrl: "AGENTSCOPE_BASE_URL",
   maxIters: "AGENTSCOPE_MAX_ITERS",
 } as const;
 
 /** ReAct iteration caps offered for the OX agent; an unset key means the default (100). */
 const OX_MAX_ITERS = ["30", "50", "100", "200", "500"] as const;
 
-/** Providers accepted by `AGENTSCOPE_PROVIDER`; an unset key means the dashscope default. */
-const OX_PROVIDERS = ["dashscope", "openai", "anthropic", "gemini", "ollama"] as const;
-
 /**
  * Structured model configuration for the in-process OX agent, projected onto the
  * same staged env text as the raw variables field: edits here rewrite that draft,
- * so one Apply saves both and neither view can clobber the other.
+ * so one Apply saves both and neither view can clobber the other. The providers
+ * are profiles (`modelProfiles.ts`); the iteration cap stays a plain variable.
  */
 function OxModelFields({
   envText,
   onEnvChange,
   saving,
+  onUnparsable,
 }: {
   envText: string;
   onEnvChange: (text: string) => void;
   saving: boolean;
+  onUnparsable: (message: string | null) => void;
 }) {
-  const parsed = safeParseEnv(envText);
-  const get = (key: string) => parsed?.[key] ?? "";
+  const env = useMemo(() => safeParseEnv(envText), [envText]);
   const patch = (key: string, value: string) => {
     // A staged draft with invalid syntax is left alone: fixing it is the raw
     // field's job, and rewriting it here would silently drop the user's edits.
-    if (!parsed) return;
-    const env = { ...parsed };
-    if (value) env[key] = value;
-    else delete env[key];
-    onEnvChange(formatEnv(env));
+    if (!env) return;
+    const next = { ...env };
+    if (value) next[key] = value;
+    else delete next[key];
+    onEnvChange(formatEnv(next));
   };
   return (
     <>
       <h4 className={styles.section}>
         <T>Model provider</T>
       </h4>
-      <label className={styles.label} htmlFor="ox-provider">
-        <T>Provider</T>
-      </label>
-      <div className={styles.controls}>
-        <Select
-          id="ox-provider"
-          value={get(OX_ENV_KEYS.provider)}
-          disabled={saving}
-          options={[{ value: "", label: "Default (Dashscope)" }, ...OX_PROVIDERS.map((p) => ({ value: p, label: p }))]}
-          onChange={(v) => patch(OX_ENV_KEYS.provider, v)}
-          aria-label={tx("Provider")}
+      <p className={styles.hint}>
+        <T>New sessions start with the first profile; pick another in the composer's model menu.</T>
+      </p>
+      {env && (
+        <ModelProfiles
+          env={env}
+          envText={envText}
+          saving={saving}
+          onEnvChange={onEnvChange}
+          onUnparsable={onUnparsable}
         />
-      </div>
-      <label className={styles.label} htmlFor="ox-api-key">
-        <T>API key</T>
-      </label>
-      <div className={styles.controls}>
-        <Input
-          id="ox-api-key"
-          type="password"
-          mono
-          value={get(OX_ENV_KEYS.apiKey)}
-          disabled={saving}
-          autoComplete="new-password"
-          placeholder="sk-…"
-          onChange={(e) => patch(OX_ENV_KEYS.apiKey, e.target.value)}
-        />
-      </div>
-      <label className={styles.label} htmlFor="ox-model">
-        <T>Model</T>
-      </label>
-      <div className={styles.controls}>
-        <Input
-          id="ox-model"
-          mono
-          value={get(OX_ENV_KEYS.model)}
-          disabled={saving}
-          placeholder="qwen3-coder-plus"
-          onChange={(e) => patch(OX_ENV_KEYS.model, e.target.value)}
-        />
-      </div>
-      <label className={styles.label} htmlFor="ox-base-url">
-        <T>Base URL</T>
-      </label>
-      <div className={styles.controls}>
-        <Input
-          id="ox-base-url"
-          mono
-          value={get(OX_ENV_KEYS.baseUrl)}
-          disabled={saving}
-          placeholder="Optional override"
-          onChange={(e) => patch(OX_ENV_KEYS.baseUrl, e.target.value)}
-        />
-      </div>
+      )}
       <label className={styles.label} htmlFor="ox-max-iters">
         <T>Max iterations</T>
       </label>
       <div className={styles.controls}>
         <Select
           id="ox-max-iters"
-          value={get(OX_ENV_KEYS.maxIters)}
+          value={env?.[OX_ENV_KEYS.maxIters] ?? ""}
           disabled={saving}
           options={[{ value: "", label: "Default (100)" }, ...OX_MAX_ITERS.map((n) => ({ value: n, label: n }))]}
           onChange={(v) => patch(OX_ENV_KEYS.maxIters, v)}
@@ -353,19 +298,10 @@ function OxModelFields({
         />
       </div>
       <p className={styles.hint}>
-        <T>Model is required; the rest falls back to provider defaults. Changes apply to new sessions.</T>
+        <T>ID is required; the model falls back to it and the adapter to openai. Changes apply to new sessions.</T>
       </p>
     </>
   );
-}
-
-/** parseEnv that tolerates a staged draft with invalid entries instead of throwing. */
-function safeParseEnv(text: string): Record<string, string> | null {
-  try {
-    return parseEnv(text);
-  } catch {
-    return null;
-  }
 }
 
 /** Login hints are plain text with optional backtick-delimited command spans. */

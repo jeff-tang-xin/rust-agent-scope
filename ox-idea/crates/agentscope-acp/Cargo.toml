@@ -19,7 +19,8 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # io-std：main.rs 的 tokio::io::stdin/stdout；ox-idea 根基线不含它，此前靠 core 的 tokio "full" 传递兜底。
-tokio = { workspace = true, features = ["io-std"] }
+# sync：RpcConn 的 tokio::sync::Mutex / watch / oneshot 与子智能体事件转发用的 broadcast。
+tokio = { workspace = true, features = ["io-std", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true

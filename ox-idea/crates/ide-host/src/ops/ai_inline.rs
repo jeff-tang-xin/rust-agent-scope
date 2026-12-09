@@ -318,8 +318,11 @@ pub async fn inline_ai(
         mode, &snap.language.0, &instruction, &snap.text, caret_byte, &sel_text, &imports, enclosing.as_deref(), &snippets, &diagnostics,
     );
     let pairs: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let model: Arc<dyn Model> =
-        agentscope_acp::session::build_model(&pairs).map_err(|e| IdeError::unavailable(format!("model unavailable: {e}")))?;
+    let profiles = agentscope_acp::profile::profiles_from_env(&pairs)
+        .map_err(|e| IdeError::unavailable(format!("model unavailable: {e}")))?;
+    let (_, built) = agentscope_acp::session::build_session_model(&profiles, None, &pairs)
+        .map_err(|e| IdeError::unavailable(format!("model unavailable: {e}")))?;
+    let model: Arc<dyn Model> = built.model;
     let chat = ChatRequest {
         messages,
         options: GenerateOptions {

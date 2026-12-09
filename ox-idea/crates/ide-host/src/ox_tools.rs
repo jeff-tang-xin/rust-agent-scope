@@ -83,23 +83,67 @@ fn project_brief(root: &std::path::Path) -> Option<String> {
          不要用 shell 拼启动命令——IDE 负责进程簿记，shell 起的进程你停不掉。\n\
          - 大型项目（Rust/Java/Go 多模块）首次构建常见 5-10 分钟：编译期持续输出属正常，\n\
          耐心等待命令自然结束，不要中途判定卡死/超时而取消；增量构建通常秒级。\n\
-         - 以下是自动检测到的配置；用户自定义配置用 get_run_configurations 现查。\n",
+         - 自动检测到的配置按目录分组摘要如下：\n",
     );
-    for config in configs.iter().take(20) {
-        let cwd = config.cwd.as_ref().map(|p| p.0.display().to_string()).unwrap_or_default();
-        brief.push_str(&format!(
-            "- [{}] {} — `{} {}`{}\n",
-            config.kind,
-            config.name,
-            config.command,
-            config.args.join(" "),
-            if cwd.is_empty() { String::new() } else { format!("（cwd: {cwd}）") }
+    brief.push_str(&summarize_configs(&configs));
+    Some(brief)
+}
+
+/// 检测到的配置压缩成几行：非测试配置按（kind, cwd）分组、每组一行只列前几个名字，
+/// 测试配置单独一行。原先按检测顺序取前 20 条逐条展开命令行与 cwd——多子项目仓库里
+/// 排在后面的 cargo/maven 配置被 npm 脚本全部挤掉，篇幅却被重复的命令行占满。
+fn summarize_configs(configs: &[ide_run::RunConfig]) -> String {
+    const MAX_NAMES_PER_GROUP: usize = 6;
+    const MAX_TEST_NAMES: usize = 8;
+
+    let mut groups: Vec<((String, String), Vec<&str>)> = Vec::new();
+    for c in configs.iter().filter(|c| !c.is_test) {
+        let cwd = c.cwd.as_ref().map(|p| p.0.display().to_string()).unwrap_or_default();
+        let key = (c.kind.clone(), cwd);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, names)) => names.push(c.name.as_str()),
+            None => groups.push((key, vec![c.name.as_str()])),
+        }
+    }
+
+    let mut out = String::new();
+    for ((kind, cwd), names) in &groups {
+        // 子目录项目的名字带「相对路径: 」前缀（如 `apps/web: build`），全组一致时剥掉。
+        let prefix = names[0]
+            .split_once(": ")
+            .map(|(p, _)| format!("{p}: "))
+            .filter(|p| names.iter().all(|n| n.starts_with(p.as_str())));
+        let shown: Vec<&str> = names
+            .iter()
+            .take(MAX_NAMES_PER_GROUP)
+            .map(|n| prefix.as_ref().map_or(*n, |p| &n[p.len()..]))
+            .collect();
+        let more = (names.len() > MAX_NAMES_PER_GROUP)
+            .then(|| format!(" …+{}", names.len() - MAX_NAMES_PER_GROUP))
+            .unwrap_or_default();
+        let at = if cwd.is_empty() { "." } else { cwd.as_str() };
+        out.push_str(&format!(
+            "- [{kind}] {at}（{} 个）：{}{more}\n",
+            names.len(),
+            shown.join(" · ")
         ));
     }
-    if configs.len() > 20 {
-        brief.push_str(&format!("- …等共 {} 个，其余用 get_run_configurations 现查\n", configs.len()));
+
+    let tests: Vec<&str> = configs.iter().filter(|c| c.is_test).map(|c| c.name.as_str()).collect();
+    if !tests.is_empty() {
+        let shown = tests.iter().take(MAX_TEST_NAMES).copied().collect::<Vec<_>>().join(" · ");
+        let more = (tests.len() > MAX_TEST_NAMES)
+            .then(|| format!(" …+{}", tests.len() - MAX_TEST_NAMES))
+            .unwrap_or_default();
+        out.push_str(&format!("- 测试配置（{} 个）：{shown}{more}\n", tests.len()));
     }
-    Some(brief)
+
+    out.push_str(&format!(
+        "- 共 {} 个配置分 {} 组；完整清单（命令行、cwd、isTest）与用户自定义配置用 get_run_configurations 现查\n",
+        configs.len(),
+        groups.len()
+    ));
+    out
 }
 
 /// 构造工具提供者：未命中项目或项目不可用时返回空工具集与无记忆锚点
@@ -146,4 +190,38 @@ pub fn ox_tool_provider(host: Arc<Host>) -> OxToolProvider {
 /// 宿主启动时安装一次：此后进程内 ox-hareness 会话自动获得 IDE 语义工具。
 pub fn install_ox_tools(host: Arc<Host>) {
     set_ox_tool_provider(ox_tool_provider(host));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 简报分组压缩：同（kind, cwd）的非测试配置合为一行、不再逐条展开命令行；测试配置
+    /// 单独一行；尾行给出总数并指向 get_run_configurations。
+    #[test]
+    fn project_brief_groups_configs_and_lists_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"demo","scripts":{"build":"tsc","dev":"vite","lint":"eslint .","test":"vitest run"}}"#,
+        )
+        .unwrap();
+        let configs = ide_run::detect(tmp.path());
+        let tests = configs.iter().filter(|c| c.is_test).count();
+        let runs = configs.len() - tests;
+        assert!(tests >= 1 && runs >= 3, "package.json 脚本都应被检测到: {configs:?}");
+        let brief = project_brief(tmp.path()).expect("有配置必有简报");
+        assert!(brief.contains("- [npm] "), "{brief}");
+        assert!(brief.contains(&format!("（{runs} 个）：")), "非测试脚本按 cwd 合为一行: {brief}");
+        for name in ["build", "dev", "lint"] {
+            assert!(brief.contains(name), "{brief}");
+        }
+        assert!(
+            brief.contains(&format!("- 测试配置（{tests} 个）：")),
+            "测试配置单独一行: {brief}"
+        );
+        assert!(!brief.contains("— `"), "不再逐条展开命令行: {brief}");
+        assert!(brief.contains(&format!("共 {} 个配置分 1 组", configs.len())), "{brief}");
+        assert!(brief.contains("get_run_configurations"), "{brief}");
+    }
 }

@@ -30,7 +30,7 @@ use agentscope_core::session::SessionLogStore;
 use agentscope_core::state::AgentStateStore;
 use agentscope_core::permission::PermissionContextState;
 use agentscope_core::tool::Toolkit;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::compaction::{compact_in_state, CompactionConfig, ConversationCompactor};
 use agentscope_core::agent::IterationHook;
@@ -43,7 +43,9 @@ use crate::subagent::{
 };
 use crate::subagents_middleware::SubagentsMiddleware;
 use crate::task::{TaskRepository, WorkspaceTaskRepository};
-use crate::tools_agent_spawn::{AgentListTool, AgentSendTool, AgentSpawnCore, AgentSpawnTool};
+use crate::tools_agent_spawn::{
+    AgentListTool, AgentSendTool, AgentSpawnCore, AgentSpawnTool, SubagentEvent,
+};
 use crate::workspace::WorkspaceManager;
 
 // 模块布局：子代理构造的纯函数与工厂在 `agent/factories.rs`；本文件保留
@@ -120,6 +122,9 @@ pub struct HarnessAgent {
     workspace_manager: Option<Arc<WorkspaceManager>>,
     plan_mode_manager: Option<Arc<PlanModeManager>>,
     subagent_manager: Option<Arc<DefaultAgentManager>>,
+    /// 子代理派发核心（agent_spawn / send / list 三工具共享；子智能体生命周期
+    /// 事件经 [`HarnessAgent::subagent_events`] 对外暴露）。禁用/叶子模式时 `None`。
+    agent_spawn_core: Option<Arc<AgentSpawnCore>>,
     task_repository: Option<Arc<dyn TaskRepository>>,
     /// 手动压缩（[`HarnessAgent::compact_now`]）所需的运行时：与迭代钩子共用
     /// 同一 compactor/config/窗口（build 时一并构造；压缩禁用则为 None）。
@@ -332,6 +337,20 @@ impl HarnessAgent {
     /// 子代理管理器（禁用/叶子模式时 `None`）。
     pub fn subagent_manager(&self) -> Option<&Arc<DefaultAgentManager>> {
         self.subagent_manager.as_ref()
+    }
+
+    /// 子代理派发核心（禁用/叶子模式时 `None`）。
+    pub fn agent_spawn_core(&self) -> Option<&Arc<AgentSpawnCore>> {
+        self.agent_spawn_core.as_ref()
+    }
+
+    /// 订阅子智能体生命周期事件（[`SubagentEvent`]）：每次 spawn 带 task / send
+    /// 发一对 Started → 终态。禁用/叶子模式时 `None`。宿主 / ACP 适配层在首个
+    /// prompt 时订阅并映射为 IDE 时间线的 `subagent_update`。
+    pub fn subagent_events(&self) -> Option<broadcast::Receiver<SubagentEvent>> {
+        self.agent_spawn_core
+            .as_ref()
+            .map(|core| core.subscribe_events())
     }
 
     /// 子代理中间件（禁用/叶子模式时 `None`；测试与后续 gateway 接线用）。
@@ -677,10 +696,15 @@ impl HarnessAgentBuilder {
 
         // 5) SubagentsMiddleware：子代理清单注入系统提示 + 任务投递推送。
         //    delegate 引用在构建完成后经 bind_agent 回填（Weak 防循环持有）。
+        //    指引段与提醒只提工具面真有的工具：宿主 toolkit 注册了任务工具
+        //    （如 studio 的 Team 模式）才写 task_list / task_cancel / task_output——
+        //    与 5.4 同理，提示词承诺了没有的工具，模型就会去调不存在的工具。
+        let task_tools = toolkit.contains(crate::tools::TaskListTool::NAME);
         let subagents_middleware = subagent_manager.as_ref().map(|manager| {
             Arc::new(SubagentsMiddleware::new(
                 manager.clone(),
                 task_repository.clone(),
+                task_tools,
             ))
         });
         // 5.4) 子代理派发工具：SubagentsMiddleware 的系统提示（SUBAGENT_SECTION_TEMPLATE）
@@ -689,15 +713,19 @@ impl HarnessAgentBuilder {
         //      收到 "tool not registered"，然后在既有工具里乱选（曾导致模型想派
         //      子代理却反复误调 browser_navigate）。注册在子代理工厂固化 toolkit
         //      快照之后：子代理是 leaf（提示词禁止再派生），不该拿到派发工具。
+        let mut agent_spawn_core: Option<Arc<AgentSpawnCore>> = None;
         if let Some(manager) = &subagent_manager {
             let core = AgentSpawnCore::new(
                 Arc::clone(manager),
                 Arc::clone(&task_repository),
                 0, // HarnessAgentBuilder 装配的是顶层主代理
+                task_tools,
             );
             toolkit.register(Arc::new(AgentSpawnTool::new(Arc::clone(&core))));
             toolkit.register(Arc::new(AgentSendTool::new(Arc::clone(&core))));
-            toolkit.register(Arc::new(AgentListTool::new(core)));
+            toolkit.register(Arc::new(AgentListTool::new(Arc::clone(&core))));
+            // 留一份给 HarnessAgent：宿主经 subagent_events() 订阅生命周期事件。
+            agent_spawn_core = Some(core);
         }
         let mut plan_middleware: Option<Arc<PlanModeMiddleware>> = None;
 
@@ -887,6 +915,7 @@ impl HarnessAgentBuilder {
             workspace_manager: Some(workspace_manager),
             plan_mode_manager,
             subagent_manager,
+            agent_spawn_core,
             task_repository: Some(task_repository),
             compaction: compaction_runtime,
         })

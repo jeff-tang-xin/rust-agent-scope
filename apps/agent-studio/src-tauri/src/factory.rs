@@ -834,7 +834,12 @@ pub fn build_agent(
             &toolkit,
             &spawn_permission_context,
         )?;
-        let core = AgentSpawnCore::new(manager, Arc::clone(&task_repo), 0);
+        let core = AgentSpawnCore::new(
+            manager,
+            Arc::clone(&task_repo),
+            0,
+            toolkit.contains(agentscope_harness::tools::TaskListTool::NAME),
+        );
         toolkit.register(Arc::new(AgentSpawnTool::new(Arc::clone(&core))));
         toolkit.register(Arc::new(AgentSendTool::new(Arc::clone(&core))));
         toolkit.register(Arc::new(AgentListTool::new(core)));

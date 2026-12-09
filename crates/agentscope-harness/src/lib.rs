@@ -95,7 +95,8 @@ pub use tools_skill::{
 pub use tools_team::{lead_context, team_action_tools, TeamActionTool, TeamTool};
 pub use tools_agent_spawn::{
     deterministic_hash, AgentListTool, AgentSendTool, AgentSpawnCore, AgentSpawnTool,
-    CTX_EXPOSE_TO_USER, CTX_FORCE_SYNC, CTX_FORCE_SYNC_TIMEOUT_SECONDS,
+    SubagentEvent, SubagentState, CTX_EXPOSE_TO_USER, CTX_FORCE_SYNC,
+    CTX_FORCE_SYNC_TIMEOUT_SECONDS,
 };
 pub use workspace::{
     DownloadedFile, FileInfo, Filesystem, GrepMatch, LocalFilesystem, LocalFsMode, PathPolicy,

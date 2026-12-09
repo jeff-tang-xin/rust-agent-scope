@@ -463,15 +463,20 @@ fn tail(mut text: String, full: Option<&Path>) -> String {
     text
 }
 
-/// Saves the full output beside the task store so the truncation notice can point at it.
-/// The tool call id comes from the agent: keep only filename-safe characters.
-fn spill(dir: &Path, id: &str, text: &str) -> Option<PathBuf> {
+/// The file name a tool call's full output is spilled to. The id comes from the agent:
+/// keep only filename-safe characters (which also keeps the name inside the outputs directory).
+pub(crate) fn spill_name(id: &str) -> String {
     let mut name: String =
         id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     if name.is_empty() {
         name.push('_');
     }
-    let path = dir.join(format!("{name}.txt"));
+    format!("{name}.txt")
+}
+
+/// Saves the full output beside the task store so the truncation notice can point at it.
+fn spill(dir: &Path, id: &str, text: &str) -> Option<PathBuf> {
+    let path = dir.join(spill_name(id));
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, text)) {
         tracing::warn!("saving full tool output {}: {e}", path.display());
         return None;

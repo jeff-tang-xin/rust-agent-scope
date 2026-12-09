@@ -8,6 +8,9 @@
 //! - 远端声明（`url`）→ 直接报错（transport 随分布式批次实现）；
 //! - gateway 暴露（`expose_to_user`）按 Java 优先级解析，但无 bridge 时不生效；
 //! - 子代理事件转发进父事件流：待 emitter 贯穿工具执行后补（当前走非流式路径）；
+//! - 子代理生命周期（Started → Done/Failed/Cancelled）经 [`SubagentEvent`] broadcast
+//!   对宿主暴露（[`AgentSpawnCore::subscribe_events`]；不进父事件流，宿主映射为
+//!   ACP `subagent_update`）；
 //! - plan mode / DENY 规则向子代理传播：待 permission 接线与 HarnessAgent
 //!   句柄可达后补（Java 侧 `propagatePlanMode` / `propagateParentDenyRules`）；
 //! - `RuntimeContext` 的 per-call 覆盖键（`CTX_FORCE_SYNC` 等）从
@@ -23,8 +26,10 @@ use agentscope_core::message::Msg;
 use agentscope_core::state::SpawnEntry;
 use agentscope_core::tool::{Tool, ToolContext, ToolOutput};
 use agentscope_core::Result;
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use agentscope_core::agent::ReActAgent;
@@ -56,6 +61,84 @@ struct SpawnedAgent {
     depth: i32,
 }
 
+/// 子智能体一次运行到达的状态（宿主据此映射 ACP `subagent_update` 的 `state`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentState {
+    /// 开始执行（`agent_spawn` 带 task / `agent_send`）。
+    Started,
+    /// 正常完成。
+    Done,
+    /// 执行报错（含 panic）。
+    Failed,
+    /// 被中止：force-sync 超时中断、后台任务取消。
+    Cancelled,
+}
+
+/// 子智能体生命周期事件——harness 对外的唯一暴露面
+/// （[`AgentSpawnCore::subscribe_events`]）：宿主 / ACP 适配层订阅后映射为 IDE 时间线
+/// 可见的 `subagent_update`，与外部 agent 的子智能体同一形态。每次执行（spawn 带
+/// task / send）发一对 Started → 终态。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentEvent {
+    /// `agent:<type>:<uuid>`——`agent_send` 的 `agent_key`。
+    pub key: String,
+    /// 声明的子智能体类型名（`agent_id`）。
+    pub agent_id: String,
+    /// 子智能体会话 id——宿主侧子时间线的标识。
+    pub session_id: String,
+    pub label: Option<String>,
+    pub state: SubagentState,
+    /// `Failed` 时的错误文本。
+    pub error: Option<String>,
+}
+
+/// 一次子智能体运行的身份：生命周期事件都按它发生。
+#[derive(Clone)]
+struct Run {
+    key: String,
+    agent_id: String,
+    session_id: String,
+    label: Option<String>,
+}
+
+impl Run {
+    fn event(&self, state: SubagentState, error: Option<String>) -> SubagentEvent {
+        SubagentEvent {
+            key: self.key.clone(),
+            agent_id: self.agent_id.clone(),
+            session_id: self.session_id.clone(),
+            label: self.label.clone(),
+            state,
+            error,
+        }
+    }
+}
+
+/// 终态兜底：执行 future 被 drop（force-sync `abort`、后台任务取消、panic 展开）而
+/// 没走到 [`run_tracked`] 的正常终态时补发——panic 算 Failed，其余算 Cancelled。
+struct Lifecycle {
+    events: broadcast::Sender<SubagentEvent>,
+    run: Run,
+    armed: bool,
+}
+
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (state, error) = if std::thread::panicking() {
+            (SubagentState::Failed, Some("subagent panicked".to_owned()))
+        } else {
+            (SubagentState::Cancelled, None)
+        };
+        // 没有订阅者不是错误（纯 harness 用法、测试）。
+        let _ = self.events.send(self.run.event(state, error));
+    }
+}
+
 /// label 反查键（对应 Java `LabelKey`）：按 (user, parent session, 小写 label) 隔离。
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct LabelKey {
@@ -69,24 +152,45 @@ pub struct AgentSpawnCore {
     agent_manager: Arc<DefaultAgentManager>,
     task_repository: Arc<dyn TaskRepository>,
     parent_spawn_depth: i32,
+    /// 工具面是否装配了任务工具（task_output / task_list / task_cancel /
+    /// wait_async_results）：结果模板只指引用户真有的工具——没装配时后台结果
+    /// 改说「完成自动推送」，不指向不存在的工具。
+    task_tools: bool,
     agents: Mutex<HashMap<String, SpawnedAgent>>,
     label_to_key: Mutex<HashMap<LabelKey, String>>,
+    /// 子智能体生命周期事件总线（[`Self::subscribe_events`]）。
+    events: broadcast::Sender<SubagentEvent>,
 }
 
 impl AgentSpawnCore {
-    /// 构造核心（`parent_spawn_depth`：父代理的 spawn 深度，顶层主代理为 0）。
+    /// 构造核心（`parent_spawn_depth`：父代理的 spawn 深度，顶层主代理为 0；
+    /// `task_tools`：工具面是否装配了任务工具，见同名字段）。
     pub fn new(
         agent_manager: Arc<DefaultAgentManager>,
         task_repository: Arc<dyn TaskRepository>,
         parent_spawn_depth: i32,
+        task_tools: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             agent_manager,
             task_repository,
             parent_spawn_depth,
+            task_tools,
             agents: Mutex::new(HashMap::new()),
             label_to_key: Mutex::new(HashMap::new()),
+            events: broadcast::channel(64).0,
         })
+    }
+
+    /// 订阅子智能体生命周期事件（[`SubagentEvent`]）：每个订阅者各收一份，只收订阅
+    /// 之后的。顶层主代理经 `HarnessAgent::subagent_events` 订阅。
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SubagentEvent> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, event: SubagentEvent) {
+        // 没有订阅者不是错误（纯 harness 用法、测试）。
+        let _ = self.events.send(event);
     }
 
     /// `agent_spawn` 主流程（对齐 Java `agentSpawn`）。
@@ -212,8 +316,12 @@ impl AgentSpawnCore {
                 self.exec_spawn_task(
                     ctx,
                     agent,
-                    &agent_id,
-                    &session_id,
+                    Run {
+                        key,
+                        agent_id,
+                        session_id,
+                        label,
+                    },
                     &spawn_info,
                     &task,
                     timeout_seconds,
@@ -225,13 +333,13 @@ impl AgentSpawnCore {
     }
 
     /// 对已 spawn（或复用）的子代理执行任务（对齐 Java `execSpawnTask`）。
+    /// 先发 `Started` 生命周期事件，再按超时策略同步等待或提交后台。
     #[allow(clippy::too_many_arguments)]
     async fn exec_spawn_task(
         &self,
         ctx: &ToolContext,
         agent: Arc<ReActAgent>,
-        agent_id: &str,
-        session_id: &str,
+        run: Run,
         spawn_info: &str,
         task: &str,
         timeout_seconds: Option<i64>,
@@ -244,46 +352,40 @@ impl AgentSpawnCore {
         }
         let force_sync = is_force_sync(ctx);
         let timeout_ms = resolve_effective_timeout_ms(timeout_seconds, ctx);
+        self.emit(run.event(SubagentState::Started, None));
 
         if timeout_ms == 0 {
             return self
-                .submit_background(ctx, agent, session_id, agent_id, spawn_info, task)
+                .submit_background(ctx, agent, run, spawn_info, task)
                 .await;
         }
-        self.exec_with_timeout_promotion(
-            ctx,
-            agent,
-            session_id,
-            spawn_info,
-            timeout_ms,
-            agent_id,
-            force_sync,
-            task,
-        )
-        .await
+        self.exec_with_timeout_promotion(ctx, agent, run, spawn_info, timeout_ms, force_sync, task)
+            .await
     }
 
     /// `timeout_seconds=0`：提交后台任务并返回 `task_id`（对齐 Java BG_RESULT_TEMPLATE）。
+    /// 完成事件由 [`run_tracked`] 发；仓库取消（abort 句柄）由 [`Lifecycle`] 兜底。
     async fn submit_background(
         &self,
         ctx: &ToolContext,
         agent: Arc<ReActAgent>,
-        session_id: &str,
-        agent_id: &str,
+        run: Run,
         header: &str,
         task: &str,
     ) -> ToolOutput {
         let task_id = format!("task_{}", Uuid::new_v4());
-        let sid = session_id.to_string();
+        let sid = run.session_id.clone();
         let uid = ctx.user_id.clone();
         let prompt = task.to_string();
+        let (self_events, tracked_run) = (self.events.clone(), run.clone());
         let spec = TaskRunSpec::Local {
             execution: Arc::new(move || {
                 let agent = agent.clone();
                 let sid = sid.clone();
                 let uid = uid.clone();
                 let prompt = prompt.clone();
-                Box::pin(async move { invoke_agent(agent, sid, uid, prompt).await })
+                let (events, run) = (self_events.clone(), tracked_run.clone());
+                Box::pin(async move { run_tracked(events, run, agent, sid, uid, prompt).await })
             }),
         };
         // 空 session 不设置（保持 None → 仓库侧落 "default" 槽）；
@@ -291,10 +393,21 @@ impl AgentSpawnCore {
         let rc = parent_runtime_context(ctx);
         match self
             .task_repository
-            .put_task(&rc, &task_id, agent_id, &ctx.session_id, spec)
+            .put_task(&rc, &task_id, &run.agent_id, &ctx.session_id, spec)
         {
-            Ok(_) => ToolOutput::ok(format!("{header}\n{}", bg_result_template(&task_id))),
-            Err(e) => ToolOutput::error(format!("failed to submit background task: {e}")),
+            Ok(_) => ToolOutput::ok(format!(
+                "{header}\n{}",
+                bg_result_template(&task_id, self.task_tools)
+            )),
+            // 提交失败：闭包随 spec 被 drop、永不执行，Started 之后没有终态来源——
+            // 这里补发 Failed，否则宿主时间线里的子智能体卡片永远停在 running。
+            Err(e) => {
+                self.emit(run.event(
+                    SubagentState::Failed,
+                    Some(format!("failed to submit background task: {e}")),
+                ));
+                ToolOutput::error(format!("failed to submit background task: {e}"))
+            }
         }
     }
 
@@ -305,34 +418,46 @@ impl AgentSpawnCore {
     /// - 超时（默认）→ 任务继续在后台跑，句柄以 [`TaskRunSpec::Adopted`]
     ///   登记进 [`TaskRepository`]，返回 `status: timeout_promoted` + `task_id`；
     /// - 执行报错 → `status: error`。
+    ///
+    /// 终态事件：Done/Failed 由 [`run_tracked`] 发；force-sync 中断发 Cancelled（abort
+    /// 后等句柄落地，事件先于工具返回）；晋升后台的由 future 自己发。
     #[allow(clippy::too_many_arguments)]
     async fn exec_with_timeout_promotion(
         &self,
         ctx: &ToolContext,
         agent: Arc<ReActAgent>,
-        session_id: &str,
+        run: Run,
         header: &str,
         timeout_ms: u64,
-        agent_id: &str,
         force_sync: bool,
         task: &str,
     ) -> ToolOutput {
-        let sid = session_id.to_string();
+        let sid = run.session_id.clone();
         let uid = ctx.user_id.clone();
         let prompt = task.to_string();
-        let mut handle = tokio::spawn(async move { invoke_agent(agent, sid, uid, prompt).await });
+        let mut handle = tokio::spawn(run_tracked(
+            self.events.clone(),
+            run.clone(),
+            agent,
+            sid,
+            uid,
+            prompt,
+        ));
 
         // 借用 &mut JoinHandle 等待：超时只丢弃借用的 future，句柄本体仍在，
         // 既可 abort（force-sync）也可移交 Adopted 规格（晋升）。
         match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut handle).await {
             Ok(Ok(Ok(text))) => ToolOutput::ok(format!("{header}\nstatus: ok\nreply:\n{text}")),
             Ok(Ok(Err(e))) => ToolOutput::error(format!("{header}\nstatus: error\nerror: {e}")),
+            // panic：Lifecycle 守卫在展开时已发 Failed("subagent panicked")。
             Ok(Err(join_err)) => {
                 ToolOutput::error(format!("{header}\nstatus: error\nerror: {join_err}"))
             }
             Err(_elapsed) => {
                 if force_sync {
+                    // 等到 future 被 drop：Lifecycle 守卫在 drop 时发 Cancelled。
                     handle.abort();
+                    let _ = handle.await;
                     ToolOutput::error(format!(
                         "{header}\n{}",
                         format_force_sync_timeout(timeout_ms)
@@ -341,13 +466,16 @@ impl AgentSpawnCore {
                     let task_id = format!("task_{}", Uuid::new_v4());
                     let rc = parent_runtime_context(ctx);
                     let spec = TaskRunSpec::Adopted { handle };
-                    match self
-                        .task_repository
-                        .put_task(&rc, &task_id, agent_id, &ctx.session_id, spec)
-                    {
+                    match self.task_repository.put_task(
+                        &rc,
+                        &task_id,
+                        &run.agent_id,
+                        &ctx.session_id,
+                        spec,
+                    ) {
                         Ok(_) => ToolOutput::ok(format!(
                             "{header}\n{}",
-                            format_timeout_promoted(&task_id, timeout_ms)
+                            format_timeout_promoted(&task_id, timeout_ms, self.task_tools)
                         )),
                         Err(e) => ToolOutput::error(format!(
                             "{header}\nstatus: error\nerror: failed to promote task: {e}"
@@ -430,26 +558,24 @@ impl AgentSpawnCore {
         let force_sync = is_force_sync(ctx);
         let timeout_ms = resolve_effective_timeout_ms(timeout_seconds, ctx);
         let header = format!("agent_key: {key}");
+        let run = Run {
+            key,
+            agent_id: spawned.agent_id.clone(),
+            session_id: spawned.session_id.clone(),
+            label: spawned.label.clone(),
+        };
 
         if timeout_ms == 0 {
             return self
-                .submit_background(
-                    ctx,
-                    spawned.agent.clone(),
-                    &spawned.session_id,
-                    &spawned.agent_id,
-                    &header,
-                    message.trim(),
-                )
+                .submit_background(ctx, spawned.agent.clone(), run, &header, message.trim())
                 .await;
         }
         self.exec_with_timeout_promotion(
             ctx,
             spawned.agent.clone(),
-            &spawned.session_id,
+            run,
             &header,
             timeout_ms,
-            &spawned.agent_id,
             force_sync,
             message.trim(),
         )
@@ -579,7 +705,8 @@ impl Tool for AgentSpawnTool {
 Every response starts with three lines: agent_key (pass this verbatim to \
 agent_send as agent_key), agent_id (the subagent type name), and session_id \
 (internal; do not use as agent_key). Sync mode returns the reply below that; \
-async (timeout_seconds=0) adds task_id for task_output or wait_async_results; \
+async (timeout_seconds=0) runs the task in the background and pushes the result to you \
+when it finishes; \
 task_id is NOT agent_key. Multiple sync tool calls in one turn run in parallel \
 by default; pass a Toolkit with parallel=false to serialize, \
 or use async tasks for fire-and-forget parallelism. \
@@ -636,7 +763,7 @@ impl Tool for AgentSendTool {
         "Send a message to an existing subagent. Use the exact string from the \
 agent_key line of agent_spawn output (starts with agent:), or the label \
 you set at spawn. Do not pass agent_id, session_id, or task_id here. \
-timeout_seconds=0 returns task_id for task_output or wait_async_results. \
+timeout_seconds=0 runs in the background and pushes the result to you when it finishes. \
 Sends are follow-ups to a subagent that already holds the context you \
 gave it. Use follow-ups to steer the task or continue its work. Do not \
 re-send the same request reworded to bypass a permission denial."
@@ -708,8 +835,35 @@ impl Tool for AgentListTool {
 //  辅助函数
 // ---------------------------------------------------------------------------
 
+/// 跑一次子智能体并按结果发终态事件（Done / Failed）；中途被 drop 由 [`Lifecycle`]
+/// 补发 Cancelled（panic 时 Failed）。
+async fn run_tracked(
+    events: broadcast::Sender<SubagentEvent>,
+    run: Run,
+    agent: Arc<ReActAgent>,
+    session_id: String,
+    user_id: Option<String>,
+    prompt: String,
+) -> std::result::Result<String, String> {
+    let mut lifecycle = Lifecycle {
+        events: events.clone(),
+        run: run.clone(),
+        armed: true,
+    };
+    let result = invoke_agent(agent, session_id, user_id, prompt).await;
+    let event = match &result {
+        Ok(_) => run.event(SubagentState::Done, None),
+        Err(e) => run.event(SubagentState::Failed, Some(e.clone())),
+    };
+    // 没有订阅者不是错误。
+    let _ = events.send(event);
+    lifecycle.armed = false;
+    result
+}
+
 /// 调用子代理：child 运行时上下文（继承 user、指定 session）→ 执行 → 回复文本
 /// （对应 Java `DefaultAgentManager.invokeAgent` 的本地路径）。
+/// 带生命周期事件的包装见 [`run_tracked`]。
 async fn invoke_agent(
     agent: Arc<ReActAgent>,
     session_id: String,
@@ -840,29 +994,47 @@ fn resolve_effective_timeout_ms(timeout_seconds: Option<i64>, ctx: &ToolContext)
     ms
 }
 
-/// 后台任务结果模板（对齐 Java `BG_RESULT_TEMPLATE`）。
-fn bg_result_template(task_id: &str) -> String {
-    format!(
-        "status: accepted\ntask_id: {task_id}\n\
-Use task_output(task_id='{task_id}', block=false) to check status, \
+/// 后台任务结果模板（对齐 Java `BG_RESULT_TEMPLATE`）。`task_tools`：工具面是否装配了
+/// 任务工具——装配了才指引用它们（查状态 / 等待 / 取消），没装配就只说「完成自动推送」，
+/// 不指向不存在的工具。
+fn bg_result_template(task_id: &str, task_tools: bool) -> String {
+    let tracking = if task_tools {
+        format!(
+            "Use task_output(task_id='{task_id}', block=false) to check status, \
 wait_async_results(task_ids=...) to wait for a chosen group, \
 wait_async_results(wait_all=true) to wait for all current background tasks, \
 task_cancel(task_id='{task_id}') to cancel, or task_list() to see all tasks. \
-Do NOT call task_output immediately — the task has just started. \
+Do NOT call task_output immediately — the task has just started.\n"
+        )
+    } else {
+        String::from(
+            "The result is pushed to you automatically when it finishes — do not poll for it.\n",
+        )
+    };
+    format!(
+        "status: accepted\ntask_id: {task_id}\n\
+{tracking}\
 Do not redo the task's work yourself while it runs in the background. \
 Never mention task_id, agent_key, or session_id to the user — they are internal handles. \
 Do not read the task's output files to watch progress; wait for the result instead."
     )
 }
 
-/// 超时晋升模板（对齐 Java `formatTimeoutPromoted`）。
-fn format_timeout_promoted(task_id: &str, timeout_ms: u64) -> String {
+/// 超时晋升模板（对齐 Java `formatTimeoutPromoted`）；`task_tools` 同 [`bg_result_template`]。
+fn format_timeout_promoted(task_id: &str, timeout_ms: u64, task_tools: bool) -> String {
+    let tracking = if task_tools {
+        format!(
+            "Use task_output(task_id='{task_id}', block=false) to check status, \
+wait_async_results(task_ids=...) when this task is part of a required barrier, \
+or wait — completed tasks are pushed back to you automatically.\n"
+        )
+    } else {
+        String::from("Completed tasks are pushed back to you automatically — wait for it.\n")
+    };
     format!(
         "status: timeout_promoted\ntask_id: {task_id}\n\
 The task exceeded the {}s sync timeout but is still running in the background. \
-Use task_output(task_id='{task_id}', block=false) to check status, \
-wait_async_results(task_ids=...) when this task is part of a required barrier, \
-or wait — completed tasks are pushed back to you automatically. \
+{tracking}\
 Do NOT retry the same task.",
         timeout_ms / 1000
     )
@@ -988,7 +1160,10 @@ mod tests {
             manager.register(entry).unwrap();
         }
         let repo = Arc::new(InMemoryTaskRepository::new());
-        (AgentSpawnCore::new(manager, repo.clone(), depth), repo)
+        (
+            AgentSpawnCore::new(manager, repo.clone(), depth, true),
+            repo,
+        )
     }
 
     fn spawn_input(extra: Value) -> Value {
@@ -1462,6 +1637,25 @@ mod tests {
         // 上限 600s。
         assert_eq!(resolve_timeout_ms(Some(10_000)), 600_000);
         assert_eq!(resolve_timeout_ms(Some(120)), 120_000);
+    }
+
+    #[test]
+    fn result_templates_only_name_registered_task_tools() {
+        let with = bg_result_template("t1", true);
+        assert!(with.contains("task_output(task_id='t1', block=false) to check status"));
+        assert!(with.contains("wait_async_results(wait_all=true)"));
+        // 工具面没有任务工具：不点名任何任务工具，改为「完成自动推送」
+        let without = bg_result_template("t1", false);
+        assert!(without.contains("status: accepted\ntask_id: t1\n"));
+        assert!(without.contains("pushed to you automatically when it finishes"));
+        assert!(!without.contains("task_output"));
+        assert!(!without.contains("wait_async_results"));
+        assert!(!without.contains("task_cancel"));
+        let promoted = format_timeout_promoted("t1", 2_000, false);
+        assert!(promoted.contains("exceeded the 2s sync timeout"));
+        assert!(promoted.contains("pushed back to you automatically"));
+        assert!(!promoted.contains("task_output"));
+        assert!(format_timeout_promoted("t1", 2_000, true).contains("task_output"));
     }
 
     #[tokio::test]

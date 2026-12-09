@@ -1,5 +1,6 @@
 //! Built-in IDE tools. Transport and discovery live in `ide-mcp`.
 mod actions;
+mod agents;
 mod edit;
 mod editors;
 mod requests;
@@ -58,6 +59,10 @@ const BUILTIN_ONLY: &[&str] = &[
     "rename_refactoring",
     "refactor_code_action",
     "reformat_file",
+    // 内置 agent 监督：宿主侧 agent 任务表 / 时间线（含子智能体）/ 截断的工具完整输出
+    "agent_list_tasks",
+    "agent_read_timeline",
+    "agent_read_outputs",
 ];
 
 fn tools() -> Vec<tool::Tool> {
@@ -72,6 +77,7 @@ fn tools() -> Vec<tool::Tool> {
     tools.extend(debug::tools());
     tools.extend(vcs::tools());
     tools.extend(actions::tools());
+    tools.extend(agents::tools());
     tools.into_iter().map(|t| if BUILTIN_ONLY.contains(&t.metadata.name.as_str()) { t.builtin() } else { t }).collect()
 }
 
@@ -405,21 +411,24 @@ mod tests {
         assert!(!flag(&tools, "ide_action"));
     }
 
-    /// 防漂移契约：内置 skill（oxidea-usage）必须覆盖全部 IDE 语义工具名。
-    /// 新增工具不写进 skill，本测试即红——「智能体深刻了解 IDE」是可维护的
+    /// 防漂移契约：内置手册（常驻核心 + 场景手册）必须覆盖全部 IDE 语义工具名。
+    /// 新增工具不写进任一手册，本测试即红——「智能体深刻了解 IDE」是可维护的
     /// 不变式，不是一次性文档。确属无需引导的工具须显式列名豁免并说明理由。
     #[test]
     fn oxidea_usage_skill_covers_all_builtin_tools() {
         const EXEMPT: &[&str] = &[];
-        let skill = agentscope_acp::oxidea_skill::OXIDEA_USAGE_SKILL;
+        let guides = agentscope_acp::oxidea_skill::all_guide_texts();
+        assert!(guides.len() > 1, "常驻核心 + 场景手册都应在列: {}", guides.len());
         let missing: Vec<String> = super::tools()
             .into_iter()
             .map(|t| t.metadata.name)
-            .filter(|name| !EXEMPT.contains(&name.as_str()) && !skill.contains(name.as_str()))
+            .filter(|name| {
+                !EXEMPT.contains(&name.as_str()) && !guides.iter().any(|g| g.contains(name.as_str()))
+            })
             .collect();
         assert!(
             missing.is_empty(),
-            "oxidea-usage skill 未覆盖工具: {missing:?}——补进 agentscope-acp/src/oxidea_skill.rs 或显式豁免"
+            "IDE 操作指南（核心 + 场景手册）未覆盖工具: {missing:?}——补进 agentscope-acp/src/oxidea_skill.rs 或显式豁免"
         );
     }
 

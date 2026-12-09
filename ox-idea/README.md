@@ -17,7 +17,10 @@ OXidea 不只是把 AI 塞进侧边栏——智能体与 IDE 共享同一套内�
 
 - **内置编码智能体 OX Hareness**：基于本仓库的 AgentScope Rust 框架
   （`crates/agentscope-acp` 以 ACP v1 协议接入 IDE），能读改代码、跑构建与测试、
-  操作 Git、查数据库、驱动浏览器——工具就是 IDE 本身，不是拼凑的 CLI；
+  操作 Git、查数据库、驱动浏览器——工具就是 IDE 本身，不是拼凑的 CLI。
+  多个模型供应商（OpenAI 兼容端点 / DashScope / Anthropic / Gemini / Ollama）各自
+  带端点、凭证与厂商扩展参数，在设置里配置、在 Composer 里切换模型与思考深度；
+  不支持图片的模型可指定一个辅助小模型代看图；
 - **驱动外部智能体**：`ide-agent` 用同一套 ACP 协议会话化管理 Claude Code、
   Codex、Gemini CLI 等外部编码智能体（任务、会话、worktree）；
 - **IDE 即 MCP server**：`ide-mcp` 在 127.0.0.1 上暴露 Streamable HTTP，
@@ -49,11 +52,16 @@ OXidea 不只是把 AI 塞进侧边栏——智能体与 IDE 共享同一套内�
 
 ## 架构
 
-IDE 内核是 `crates/` 下的 **39 个 crate**（独立 Cargo workspace），按职责分
-七组：内核与文本、语言与代码洞察、运行与调试、智能体、工具窗口与集成、
-插件系统、应用壳；周边有 Tauri 应用壳（`src-tauri/`）、React 前端（`src/`）、
+IDE 内核是 `crates/` 下的 **39 个 crate**（自己的 Cargo workspace，嵌套在本仓库的
+`ox-idea/` 下），按职责分七组：内核与文本、语言与代码洞察、运行与调试、智能体、
+工具窗口与集成、插件系统、应用壳；周边有 Tauri 应用壳（`src-tauri/`）、React 前端（`src/`）、
 60+ 语言定义（`languages/`）、插件 WIT 接口（`wit/`）、官方插件（`plugins/`）、
 插件开发 SDK（`sdk/rust`）、JVM 侧组件（`java/`）与启动基准（`perf/`）。
+
+构建前提：`crates/agentscope-acp` 与 `src-tauri` 通过 path 依赖使用上级目录的
+`agentscope-*` 框架 crate（`../../../crates/...`），所以 OXidea 要在 monorepo checkout
+内构建——单独拷走 `ox-idea/` 目录目前无法编译。合并两个 workspace 是待定事项，
+在它落地前这一限制不变。
 
 每个 crate 的逐条说明见 [crates/README.md](crates/README.md)。
 

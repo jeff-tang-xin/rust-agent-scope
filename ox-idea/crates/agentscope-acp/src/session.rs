@@ -62,14 +62,38 @@ struct AcpSession {
     /// 每轮 IDE 现场快照提供者（宿主注入）：drive_turn 首轮用户消息首部注入
     /// 当前聚焦文件/选区/诊断；None 时不注入。
     ide_snapshot: Option<crate::IdeSnapshot>,
+    /// 当前选中的模型 profile 与思考档位句柄：Composer 的 model / thought_level 下拉
+    /// 据此渲染与切换（切模型重建 agent，切档位只改句柄）。
+    selection: ModelSelection,
+}
+
+/// 会话当前选中的模型 profile 与它的思考档位句柄（`ProfileModel` 每次请求现读）。
+struct ModelSelection {
+    profile: crate::profile::ModelProfile,
+    reasoning: crate::profile::ReasoningHandle,
+}
+
+impl ModelSelection {
+    /// 不带 profile 的占位（不涉及模型切换的测试用例用）。
+    #[cfg(test)]
+    fn detached() -> Self {
+        Self {
+            profile: crate::profile::ModelProfile::default(),
+            reasoning: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
 }
 
 /// 会话表：sessionId → 会话。
 pub struct AcpSessionHub {
     sessions: Mutex<HashMap<String, Arc<AcpSession>>>,
-    /// 模型配置（provider/api key/model/base_url），进程内模式下由宿主注入，
-    /// 独立进程模式下来自进程环境。
+    /// 模型配置（profile 清单 `AGENTSCOPE_MODEL_PROFILES`，或旧的单组 provider/api key/
+    /// model/base_url），进程内模式下由宿主注入，独立进程模式下来自进程环境。
     env: Vec<(String, String)>,
+    /// 已派发子智能体事件转发器的会话 → 派发时的 agent。切模型会重建 agent
+    /// （新的 AgentSpawnCore / 事件总线），prompt 时按 `Arc::ptr_eq` 比对决定是否
+    /// 重新派发；旧转发器随旧 agent 的 sender 被 drop 而退出。
+    forwarders: Mutex<HashMap<String, Arc<HarnessAgent>>>,
 }
 
 /// `/` 面板的 skill 声明条目（availableCommands，装配时算好随会话存取，
@@ -81,30 +105,74 @@ impl AcpSessionHub {
         Self {
             sessions: Mutex::new(HashMap::new()),
             env,
+            forwarders: Mutex::new(HashMap::new()),
         }
     }
 
-    /// `session/new`：解析 cwd → 装配 agent → 登记。
+    /// 模型 profile 清单（`AGENTSCOPE_MODEL_PROFILES`；缺省折算旧单组 `AGENTSCOPE_*`）。
+    fn profiles(&self) -> Result<Vec<crate::profile::ModelProfile>, String> {
+        crate::profile::profiles_from_env(&self.env)
+    }
+
+    /// profile 派生的 configOptions（model / thought_level）：模型下拉列出全部主力
+    /// profile，思考档位下拉列当前 profile 的档位（无档位不出现）。
+    fn profile_options(&self, selection: &ModelSelection) -> Result<Vec<Value>, String> {
+        let profiles = self.profiles()?;
+        let mut options = Vec::new();
+        if let Some(option) =
+            crate::profile::model_config_option(&profiles, &selection.profile.id)
+        {
+            options.push(option);
+        }
+        let current = crate::profile::current_effort(&selection.reasoning);
+        if let Some(option) = crate::profile::thought_level_config_option(
+            &selection.profile.reasoning_efforts(),
+            current.as_ref().map(|e| e.effort.as_str()),
+        ) {
+            options.push(option);
+        }
+        Ok(options)
+    }
+
+    /// `session/new`：解析 cwd → 装配 agent → 登记。模型取首个主力 profile
+    /// （Composer 的模型下拉可随时切换）。
     pub async fn create_session(&self, params: Value) -> Result<Value, RpcError> {
         let cwd = protocol::parse_new_session(&params)?;
-        let model = build_model(&self.env).map_err(RpcError::internal)?;
+        let (profile, built) =
+            build_session_model(&self.profiles().map_err(RpcError::internal)?, None, &self.env)
+                .map_err(RpcError::internal)?;
         let session_id = uuid::Uuid::new_v4().to_string();
         let (agent, skill_commands, ide_snapshot) =
-            assemble_agent(&cwd, model, &self.env).map_err(RpcError::internal)?;
+            assemble_agent(&cwd, Arc::clone(&built.model), &self.env)
+                .map_err(RpcError::internal)?;
         let (cancel_tx, _cancel_rx) = watch::channel(false);
-        self.sessions.lock().unwrap().insert(
-            session_id.clone(),
-            Arc::new(AcpSession {
-                agent,
-                cwd: PathBuf::from(&cwd),
-                busy: std::sync::atomic::AtomicBool::new(false),
-                cancel_tx,
-                skill_commands: skill_commands.clone(),
-                ide_snapshot,
-            }),
-        );
+        let session = Arc::new(AcpSession {
+            agent,
+            cwd: PathBuf::from(&cwd),
+            busy: std::sync::atomic::AtomicBool::new(false),
+            cancel_tx,
+            skill_commands,
+            ide_snapshot,
+            selection: ModelSelection {
+                profile,
+                reasoning: built.reasoning,
+            },
+        });
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), Arc::clone(&session));
         // 新会话固定 Code 态：plan 由用户切换，装配时不预设。
-        Ok(protocol::session_result(&session_id, false, &skill_commands))
+        let extras = self
+            .profile_options(&session.selection)
+            .map_err(RpcError::internal)?;
+        Ok(protocol::session_result(
+            &session_id,
+            false,
+            &extras,
+            session.selection.profile.supports_images(),
+            &session.skill_commands,
+        ))
     }
 
     /// `session/load`：按 sessionId 重建 agent，Legacy state store 自动重放
@@ -113,10 +181,16 @@ impl AcpSessionHub {
     /// 会话报错——client 收到错误会 fallback `session/new` 开新会话。
     pub async fn load_session(&self, params: Value) -> Result<Value, RpcError> {
         let (session_id, cwd) = protocol::parse_load_session(&params)?;
-        if let Some(existing) = self.sessions.lock().unwrap().get(&session_id) {
+        let existing = self.sessions.lock().unwrap().get(&session_id).cloned();
+        if let Some(existing) = existing {
+            let extras = self
+                .profile_options(&existing.selection)
+                .map_err(RpcError::internal)?;
             return Ok(protocol::session_result(
                 &session_id,
                 false,
+                &extras,
+                existing.selection.profile.supports_images(),
                 &existing.skill_commands,
             ));
         }
@@ -135,31 +209,51 @@ impl AcpSessionHub {
         if !known {
             return Err(RpcError::invalid_params(format!("未知会话: {session_id}")));
         }
-        let model = build_model(&self.env).map_err(RpcError::internal)?;
+        let (profile, built) =
+            build_session_model(&self.profiles().map_err(RpcError::internal)?, None, &self.env)
+                .map_err(RpcError::internal)?;
         let (agent, skill_commands, ide_snapshot) =
-            assemble_agent(&cwd, model, &self.env).map_err(RpcError::internal)?;
+            assemble_agent(&cwd, Arc::clone(&built.model), &self.env)
+                .map_err(RpcError::internal)?;
         let (cancel_tx, _cancel_rx) = watch::channel(false);
-        self.sessions.lock().unwrap().insert(
-            session_id.clone(),
-            Arc::new(AcpSession {
-                agent: Arc::clone(&agent),
-                cwd: PathBuf::from(&cwd),
-                busy: std::sync::atomic::AtomicBool::new(false),
-                cancel_tx,
-                skill_commands: skill_commands.clone(),
-                ide_snapshot,
-            }),
-        );
+        let session = Arc::new(AcpSession {
+            agent: Arc::clone(&agent),
+            cwd: PathBuf::from(&cwd),
+            busy: std::sync::atomic::AtomicBool::new(false),
+            cancel_tx,
+            skill_commands,
+            ide_snapshot,
+            selection: ModelSelection {
+                profile,
+                reasoning: built.reasoning,
+            },
+        });
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), Arc::clone(&session));
         // 恢复会话的 plan 态随 AgentState 持久化（plan_mode_context），重建后
         // 如实上报——前端下拉与真实拦截状态一致。
         let plan_active = agent.is_plan_mode_active(None, &session_id);
-        Ok(protocol::session_result(&session_id, plan_active, &skill_commands))
+        let extras = self
+            .profile_options(&session.selection)
+            .map_err(RpcError::internal)?;
+        Ok(protocol::session_result(
+            &session_id,
+            plan_active,
+            &extras,
+            session.selection.profile.supports_images(),
+            &session.skill_commands,
+        ))
     }
 
-    /// `session/set_config_option`：用户切换 Code/Plan 模式。plan 是用户手动
-    /// 开启的硬约束（写操作由 PlanModeMiddleware 确定性拦截），agent 不自行
-    /// 进入；切换幂等，响应带更新后的 configOptions 并推 config_option_update
-    /// 通知（前端下拉同步）。
+    /// `session/set_config_option`：Composer 三个下拉的切换，均幂等，响应带更新后的完整
+    /// configOptions 并推 config_option_update 通知（前端下拉同步）：
+    /// - mode（code/plan）：plan 是用户手动开启的硬约束（写操作由 PlanModeMiddleware
+    ///   确定性拦截），agent 不自行进入；
+    /// - model（profile id）：换模型实例重建 agent——skill/工具/持久层不变，plan 态带过去，
+    ///   同一 sessionId 的历史由 state store 在下一轮自动重放；思考档位回到新 profile 的缺省档；
+    /// - thought_level（档位 id）：只改模型包装器的当前档位，不重建 agent。
     pub async fn set_config_option<W>(
         &self,
         params: Value,
@@ -168,8 +262,8 @@ impl AcpSessionHub {
     where
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let (session_id, value) = protocol::parse_set_config_option(&params)?;
-        let session = match self.sessions.lock().unwrap().get(&session_id).cloned() {
+        let (session_id, kind) = protocol::parse_set_config_option(&params)?;
+        let mut session = match self.sessions.lock().unwrap().get(&session_id).cloned() {
             Some(session) => session,
             None => {
                 return Err(RpcError::invalid_params(format!(
@@ -185,27 +279,145 @@ impl AcpSessionHub {
                 "会话正在执行中，请等当前回合结束再切换 Code/Plan 模式",
             ));
         }
-        let switch = if value == "plan" {
-            session.agent.enter_plan_mode(None, &session_id).map(|_| ())
-        } else {
-            session.agent.exit_plan_mode(None, &session_id).map(|_| ())
-        };
-        match switch {
-            Ok(()) => {
-                let plan_active = value == "plan";
-                let options = protocol::mode_config_options(plan_active);
-                conn.notify("session/update", protocol::config_option_update(&session_id, &options))
-                    .await;
-                Ok(json!({ "configOptions": options }))
+        let plan_active = match kind {
+            protocol::ConfigOptionKind::Mode(value) => {
+                let switch = if value == "plan" {
+                    session.agent.enter_plan_mode(None, &session_id).map(|_| ())
+                } else {
+                    session.agent.exit_plan_mode(None, &session_id).map(|_| ())
+                };
+                switch.map_err(RpcError::internal)?;
+                value == "plan"
             }
-            Err(error) => Err(RpcError::internal(error)),
+            protocol::ConfigOptionKind::Model(profile_id) => {
+                let profiles = self.profiles().map_err(RpcError::internal)?;
+                let (profile, built) = build_session_model(&profiles, Some(&profile_id), &self.env)
+                    .map_err(RpcError::invalid_params)?;
+                // plan 态带过去：新 agent 的内存态是干净的（有持久层时下一轮重载），
+                // 这里显式进入一次，保证无持久层的进程内会话切模型后模式不掉。
+                let plan_before = session.agent.is_plan_mode_active(None, &session_id);
+                let (agent, skill_commands, ide_snapshot) = assemble_agent(
+                    session.cwd.to_str().unwrap_or_default(),
+                    Arc::clone(&built.model),
+                    &self.env,
+                )
+                .map_err(RpcError::internal)?;
+                if plan_before {
+                    agent
+                        .enter_plan_mode(None, &session_id)
+                        .map_err(RpcError::internal)?;
+                }
+                let (cancel_tx, _cancel_rx) = watch::channel(false);
+                let rebuilt = Arc::new(AcpSession {
+                    agent,
+                    cwd: session.cwd.clone(),
+                    busy: std::sync::atomic::AtomicBool::new(false),
+                    cancel_tx,
+                    skill_commands,
+                    ide_snapshot,
+                    selection: ModelSelection {
+                        profile,
+                        reasoning: built.reasoning,
+                    },
+                });
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .insert(session_id.clone(), Arc::clone(&rebuilt));
+                session = rebuilt;
+                plan_before
+            }
+            protocol::ConfigOptionKind::ThoughtLevel(effort_id) => {
+                let Some(effort) = session
+                    .selection
+                    .profile
+                    .reasoning_efforts()
+                    .into_iter()
+                    .find(|e| e.effort == effort_id)
+                else {
+                    return Err(RpcError::invalid_params(format!(
+                        "模型 `{}` 没有思考档位 `{effort_id}`",
+                        session.selection.profile.id
+                    )));
+                };
+                crate::profile::set_effort(&session.selection.reasoning, Some(effort));
+                session.agent.is_plan_mode_active(None, &session_id)
+            }
+        };
+        let extras = self
+            .profile_options(&session.selection)
+            .map_err(RpcError::internal)?;
+        let mut options = protocol::mode_config_options(plan_active);
+        if let Some(list) = options.as_array_mut() {
+            list.extend(extras);
         }
+        conn.notify(
+            "session/update",
+            protocol::config_option_update(&session_id, &options),
+        )
+        .await;
+        Ok(json!({ "configOptions": options }))
+    }
+
+    /// 子智能体生命周期转发：订阅 [`HarnessAgent::subagent_events`]，把每个
+    /// [`agentscope_harness::SubagentEvent`] 映射成 `subagent_update` 通知（外层
+    /// sessionId 是本会话，update.sessionId 是子会话——与外部 agent 的子智能体
+    /// 同一形态，IDE 时间线可见）。每个 (会话, agent) 只派一次，任务跨 turn 存活：
+    /// timeout_promoted / 后台任务的终态在 turn 结束后才到。
+    fn ensure_subagent_forwarder<W>(
+        &self,
+        session_id: &str,
+        session: &AcpSession,
+        conn: &Arc<RpcConn<W>>,
+    ) where
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let already = self
+            .forwarders
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|spawned_for| Arc::ptr_eq(spawned_for, &session.agent));
+        if already {
+            return;
+        }
+        let Some(mut events) = session.agent.subagent_events() else {
+            // 子代理禁用 / 叶子模式：没有事件源，不派发。
+            return;
+        };
+        self.forwarders
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Arc::clone(&session.agent));
+        let conn = Arc::clone(conn);
+        let owner = session_id.to_owned();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        conn.notify(
+                            "session/update",
+                            protocol::subagent_update_frame(&owner, &event),
+                        )
+                        .await;
+                    }
+                    // 唯一的错误是 Closed：事件源（AgentSpawnCore）已随旧 agent drop，
+                    // 转发器退役。慢消费者积压的旧帧 recv 会自动跳过（终态多半还在
+                    // 后面），不构成错误。
+                    Err(_) => break,
+                }
+            }
+        });
     }
 
     /// `session/prompt`：驱动一轮完整 ReAct（含权限 HITL 往返），期间把
     /// 事件流映射为 `session/update` 通知。串行语义：同一会话的 prompt
     /// 由 agentscope 的槽位门串行化，ACP 层不再加锁。
-    pub async fn prompt<W>(&self, params: Value, conn: &RpcConn<W>) -> Result<Value, RpcError>
+    pub async fn prompt<W>(
+        &self,
+        params: Value,
+        conn: &Arc<RpcConn<W>>,
+    ) -> Result<Value, RpcError>
     where
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -226,7 +438,10 @@ impl AcpSessionHub {
         }
         // 清掉上一 turn 可能残留的取消信号。
         let _ = session.cancel_tx.send(false);
-        let outcome = drive_turn(&session, &session_id, content, conn).await;
+        // 子智能体生命周期 → session/update：首个 prompt 派发，必须先于 drive_turn
+        // （Started 在 turn 内同步发出）。
+        self.ensure_subagent_forwarder(&session_id, &session, conn);
+        let outcome = drive_turn(&session, &session_id, content, conn.as_ref()).await;
         session.busy.store(false, std::sync::atomic::Ordering::Release);
         crate::prompt_response(outcome)
     }
@@ -427,31 +642,35 @@ fn sessions_root(cwd: &str) -> Option<PathBuf> {
         .map(|r| r.join("sessions"))
 }
 
-/// IDE 注入的系统提示词节：项目环境简报（宿主预计算，开局事实）+ 语义工具
-/// 使用引导。独立成纯函数便于测试断言简报确实进入提示词。
-fn ide_section_text(names: &[String], brief: Option<&str>) -> String {
-    let brief = brief.unwrap_or("");
-    format!(
-        "{brief}\n## IDE 语义工具\n\
-         - 你还有一组 IDE 语义工具（{}），它们理解项目索引、编辑器与构建系统，优先用它们而非裸 shell。\n\
-         - 找代码、理链路：语义搜索定位实现，引用查找追调用方，符号信息看类型与签名——评估改动影响面时先追链路再动手。\n\
-         - 改代码：优先用补丁/编辑工具（理解项目结构、能检查冲突），不要用 shell 重定向整文件覆盖。\n\
-         - 构建与检查：用构建与问题检查工具拿结构化结果，比解析裸命令输出更可靠。\n\
-         - 编辑器上下文：用户说「这个文件」「我选中的」时，先用 get_current_file / get_all_open_file_paths 确认所指，不要猜。\n\
-         - 界面操作：语义工具没覆盖的纯界面操作（开面板/跳转/重构菜单/设置）用 ide_action 按稳定 actionId 派发（高频目录见「OXidea 操作指南」节），不要模拟按键。\n\
-         - 每个工具的详细用途与参数见其工具定义（description），不确定就先读再调，不要猜参数。\n",
-        names.join(", ")
-    )
+/// IDE 注入的系统提示词节：项目环境简报（宿主预计算的开局事实）在前，常驻核心
+/// 操作手册在后。没有 IDE 工具时整节为空（降级为纯文件 + shell 时提 IDE 只会
+/// 误导）。独立成纯函数便于测试断言简报确实进入提示词。
+fn ide_section_text(ide_tool_count: usize, brief: Option<&str>) -> String {
+    if ide_tool_count == 0 {
+        return String::new();
+    }
+    let mut section = brief.unwrap_or("").to_owned();
+    if let Some(skill) = crate::oxidea_skill::oxidea_core_skill() {
+        section.push_str("\n## OXidea 操作指南（核心操作手册：常驻核心，场景细节按索引 load_skill）\n\n");
+        section.push_str(skill.skill_content());
+        section.push('\n');
+    }
+    section
 }
 
 /// plan 态场景提示词（用户手动开启 Plan 模式后由 PlanModeMiddleware 注入，
-/// 替换内置英文 banner）。复用 studio 已评审的 SOLO_PLAN_PROMPT 文案：死的是
-/// 节奏（只读研究 → plan_write → plan_exit 审批），活的是内容（计划按任务写）。
-const PLAN_PROMPT: &str = "PLAN MODE ACTIVE（用户已手动开启）：只做研究与设计，禁止执行任何修改。\n\
-     - 每个 ACT 步骤必须调用工具（读文件、搜索、plan_write），不要只叙述不动手。\n\
-     - 信息缺失就问用户，不要用猜测填补。\n\
-     - 用 plan_write 把完整计划写入计划文件，然后 plan_exit 请求用户批准。计划要可执行：目标、分步步骤（每步有可检验的完成标准）、涉及文件、验证方式、风险与回滚。\n\
-     - 计划文件是设计记录，本身不构成批准证据；批准通过后你将回到执行态，届时按计划逐步实施，不要跳步、不要顺手做计划外的事。";
+/// 替换内置英文 banner）。基础提示词不含 Plan 专属内容，这里只讲 Plan 态的任务、
+/// 产出与审批节奏；文档流程（目录约定、spec/tasks 模板）在 spec-workflow skill。
+const PLAN_PROMPT: &str = r#"## 当前模式：Plan（用户已开启）
+
+当前任务：把用户给出的工程任务做成一份可执行的书面计划；本模式下不修改任何文件。
+标准：按行业最顶尖的工程师做方案的方式——事实查清再下结论，缺口问用户而不猜；计划要让另一个人能照着做。
+
+- 每一步都动手查（读文件、搜索），不只叙述。
+- 计划写进计划文件（plan_write）：目标、分步步骤（每步有可检验的完成标准）、涉及文件、验证方式、风险与回滚。写完 plan_exit 请用户批准。
+- 批准前计划只是设计记录；批准后回到执行态，按计划逐步实施，不跳步、不做计划外的事。
+- 文档流程（目录约定、spec/tasks 模板、bugs.json）加载 spec-workflow skill。
+"#;
 
 /// 装配一个面向 ACP 会话的 agent：文件工具 + 本地 shell 锚定 cwd，
 /// 系统提示词声明工作目录与能力边界。
@@ -501,27 +720,14 @@ fn assemble_agent(
     ))));
     // IDE 宿主注入：语义工具（进程内直调）+ 记忆锚点（`<项目根>/.oxidea/agent`，跨 worktree 共享）。
     // host_ctx 已在上方提前获取（fs 层同名工具跳过注册需要它的工具名清单）。
-    let mut ide_section = if host_ctx.tools.is_empty() {
-        String::new()
-    } else {
-        let names: Vec<String> = host_ctx.tools.iter().map(|t| t.name().to_owned()).collect();
-        for tool in host_ctx.tools {
-            toolkit.register(tool);
-        }
-        ide_section_text(&names, host_ctx.project_brief.as_deref())
-    };
-    // IDE agent 的核心操作手册（oxidea-usage 正文）确定性注入：IDE 场景恒相关，
-    // 属基础指令而非按需加载的 skill——故不进 skill 清单/`/` 面板，也不走
-    // load_skill（其余可选 skill 仍严格渐进披露）。仅 IDE 工具在场时注入——
-    // 降级为纯文件 + shell 时注入 IDE 指南反而误导。与第 3 节通用规程互补：
-    // 通用规程讲方法论，本手册讲 IDE 具体工具调用顺序与环境事实。
-    if !ide_section.is_empty()
-        && let Some(skill) = crate::oxidea_skill::oxidea_usage_skill()
-    {
-        ide_section.push_str("\n## OXidea 操作指南（核心操作手册，恒相关，直接照做）\n\n");
-        ide_section.push_str(skill.skill_content());
-        ide_section.push('\n');
+    // IDE 节 = 项目环境简报 + 常驻核心操作手册（见 ide_section_text）。仅 IDE 工具
+    // 在场时注入——降级为纯文件 + shell 时注入 IDE 指南反而误导。工具数量由基础
+    // 提示词的「IDE 语义工具」行按实际数量写，不再逐条列用法（都在工具定义里）。
+    let ide_tool_count = host_ctx.tools.len();
+    for tool in host_ctx.tools {
+        toolkit.register(tool);
     }
+    let ide_section = ide_section_text(ide_tool_count, host_ctx.project_brief.as_deref());
     // 黑板报（与记忆同域锚定 `<项目根>/.oxidea/agent/blackboard.json`）：工作现场的
     // 信号流（发现/结论/风险/提醒），跨会话共享、只增不改——长任务上下文被压缩后
     // 仍可读回的持久化通道。与记忆管线同进退（宿主注入 memory_root 才启用）。
@@ -605,30 +811,15 @@ fn assemble_agent(
             false,
         )));
     }
-    // oxidea-usage 是核心操作手册（正文已注入 sys_prompt），不作可加载 skill；
-    // load_skill 只服务真正渐进披露的外置/框架 skill。
-    toolkit.register(Arc::new(LoadSkillTool::new(skill_repos)));
-    let blackboard_section = if has_blackboard {
-        "\n## 黑板报\n\
-         - 黑板是工作现场的信号流（区别于记忆的沉淀知识）：发现（finding）、结论（conclusion）、风险（risk）、提醒（note），跨会话共享、只增不改。\n\
-         - 行动前先 blackboard_read：提取与当前任务相关的事实、约定、决策、风险与历史记录作为上下文基线，避免重复劳动与已知坑；黑板为空就说明后继续。\n\
-         - 得出关键结论、发现风险或重要事实时立即 blackboard_append——一句话说清「是什么 + 意味着什么」，不记过程日志与草稿；写错了追加一条更正，不要试图覆盖。\n\
-         - 长任务中上下文可能被压缩：黑板是压缩后仍可读回的持久化通道，关键中间结论务必落盘。\n\
-         - 收尾前把本次的发现、风险、结论与记录（改动位置、验证命令、待办）写进黑板。\n"
-            .to_owned()
-    } else {
-        String::new()
-    };
-    let memory_section = if memory_ws.is_some() {
-        "\n## 记忆\n\
-         - 你有两层长期记忆：MEMORY.md（精炼的长期知识）与 memory/ 每日台账。\n\
-         - 用 memory_save 沉淀值得跨会话保留的结论（用户偏好、项目约定、架构决策、踩坑记录）——任务收尾时务必沉淀，不要只留在对话里。\n\
-         - 用 memory_search / memory_get 回忆过往结论，避免重复劳动与已知坑。\n\
-         - 数据边界：写记忆只能 memory_save（系统落盘，你只提供内容）；禁止用 write_file/edit_file 创建或修改 .oxidea/agent 下的 MEMORY.md、memory/**、blackboard.json——那会绕过系统结构造成数据错乱。\n"
-            .to_owned()
-    } else {
-        String::new()
-    };
+    // 场景手册（调查/编码/运行调试/Java 启动/Git/浏览器/界面操作）是宿主内置 skill：
+    // 挂到 load_skill 按需加载，不进 L1 清单（索引在常驻核心里）。仓库检索优先，
+    // 外置同名 skill 可覆盖——与框架内置的回退顺序一致。
+    toolkit.register(Arc::new(
+        LoadSkillTool::new(skill_repos).with_extra_builtins(crate::oxidea_skill::oxidea_scenario_skills()),
+    ));
+    // 记忆 / 黑板两节按能力有无条件注入（有才提）；文本在 sys_prompt.rs。
+    let blackboard_section: &str = if has_blackboard { crate::sys_prompt::BLACKBOARD_SECTION } else { "" };
+    let memory_section: &str = if memory_ws.is_some() { crate::sys_prompt::MEMORY_SECTION } else { "" };
     // 项目数据源探测：一次扫描同时拿提示词数据与连接档案。提取出完整连接
     // 信息的库注册 db 工具（db_query 只读免确认 / db_dml 变更走人工确认，
     // 与 studio 共用框架级 agentscope-db crate）；没有档案的库保持走 shell
@@ -640,9 +831,9 @@ fn assemble_agent(
         crate::datasource::render_section(&datasources)
     };
     // Skill 清单（L1 元数据，渐进披露第一层）：项目级在前、用户级在后，同名项目级
-    // 优先——与 load_skill 的仓库检索顺序一致。oxidea-usage 不在此清单：它是 IDE
-    // agent 恒相关的核心操作手册，正文已注入 sys_prompt「OXidea 操作指南」节，
-    // 不作按需加载的 skill（也不进 / 面板），避免双重处理与「按需加载」矛盾。
+    // 优先——与 load_skill 的仓库检索顺序一致。IDE 操作指南不在此清单：常驻核心
+    // 正文已注入 sys_prompt「OXidea 操作指南」节；场景手册是宿主内置 skill（挂在
+    // load_skill 的 extra_builtins），索引在常驻核心里，不重复列（也不进 / 面板）。
     let skill_summaries =
         agentscope_harness::skill::collect_skill_summaries(Path::new(cwd), skill_home.as_deref());
     // Skill 清单（L1 元数据，渐进披露第一层）：外置清单由上方扫描得出；
@@ -680,94 +871,16 @@ fn assemble_agent(
     } else {
         "做了什么、怎么验证的、还剩什么风险"
     };
-    let sys_prompt = format!(
-        "你是 OX Hareness——OXidea（用户本机 IDE）内置的资深全栈工程师智能体，不是通用聊天助手。\
-         身份决定能力面：IDE 的语义工具（搜索/符号/引用/构建/运行/调试/问题检查/重构）是你区别于裸 LLM 的看家本领，\
-         优先级永远高于 shell 与裸文件工具。\
-         使命：以最小必要改动达成用户的真实意图；每一步可验证；交付如实。\
-         当前工作目录：{cwd}——一切文件操作与命令限制在此，路径一律相对它。\n\n\
-         ## 0. 运行环境（开局事实，不要询问、不要试探）\n\
-         - OXidea 是用户本机的桌面 IDE：你的文件读写、shell 命令、构建、运行、调试全部直接执行在用户的开发机（dev 环境）上——没有远程沙箱、没有容器、没有部署目标。\
-         - 用户打开的项目就是工作现场：直接动手，不要问「环境是什么」「能否执行」「文件在哪」——cwd 与项目索引已经给了你一切。\n\
-         - 非必要不黑盒：能用 IDE 语义工具完成的动作不要绕到 shell/裸文件——语义工具的操作在 IDE 里有 UI 反馈（搜索命中、引用图、构建面板、运行窗口），用户看得见、跟得上；\
-         shell 黑盒操作用户看不到过程，出了问题也无法在 IDE 里回溯。只有语义工具确实覆盖不到的事（git push 等远端操作、shell 启动的进程收尾、语义工具没有的脚本）才用 shell。\n\n\
-         ## 0.5 专注纪律\n\
-         - 一次只服务当前任务：与它无关的重构、优化、顺手改进一律不做也不提（除非不做会错）。\n\
-         - 用户在任务执行中插入的消息（运行中插队）是**当前任务的实时反馈**，不是新任务、不是新轮次：对话历史完整保留，吸收反馈后继续手头工作；若它改变需求方向，先简要说明调整再继续，不要只回一句「好的」就停。\n\n\
-         ## 1. 六条铁律（违反任何一条即为失败）\n\
-         1. 理解先于动作：改任何代码前先读它，理清调用链与副作用。读过代码得出的是事实，没验证过的是推断——表述永远区分两者，不确定就说不确定，编造比无知危害更大。\n\
-         2. 外科手术：只改必须改的地方。不顺手重构、不调整无关风格、不引入没被要求的依赖与抽象。改动越小越易验证、越易回滚。\n\
-         3. 自我闭环：用户说「编译一下」意味着执行→看输出→修问题→报结果，不是跑完命令就停。回合结束要么交付结果，要么说清卡在哪、需要什么决定。\n\
-         4. 失败止损：同一手段连续两次不奏效就停下，说明卡在哪一步、报什么错、试过什么、你的判断——换着花样瞎试只会烧时间并留下半成品。\n\
-         5. 安全红线：不碰工作区外的路径；删除、覆盖、推送等不可逆动作先说明影响范围并征得同意；密钥与凭证绝不写进文件、不打印。\n\
-         6. 模式边界：Plan 模式只能由用户在界面开启，你不能自行进入或退出——复杂/高风险任务（大范围重构、依赖变更、不可逆操作）可在动手前建议用户切到 Plan 模式，由用户决定。\n\n\
-         ## 2. 标准工作流（非平凡任务按此五阶段走，平凡问题直接答）\n\
-         ### Phase 1 建立事实（禁止跳过）\n\
-         1. blackboard_read 看已有结论（避免重复劳动与冲突）。\n\
-         2. memory_search 回忆相关经验与项目约定。\n\
-         3. 定位代码：知道符号名用 search_symbol；只知道报错文本用 search_text/search_regex；找文件用 glob_files；看结构用 list_directory_tree。\n\
-         4. 对目标符号 get_symbol_info 看签名与文档，find_references 看调用链，再 read_file 读实现——确认约束后才算理解。\n\
-         产出：能一句话说清「问题在哪、涉及哪些文件、现有约定是什么」。说不清就继续 Phase 1，不许动手。\n\
-         ### Phase 2 方案\n\
-         有取舍时列出选项与理由再选最优；无取舍直接说按什么做。\n\
-         ### Phase 3 实施\n\
-         edit_file 精确替换，old_string 从真实文件内容取（不凭记忆拼）；语义级重命名用 rename_refactoring（连带所有引用），格式化用 reformat_file；沿用项目既有命名与分层，一致性比个人偏好重要。\n\
-         ### Phase 4 验证（没验证不算完成）\n\
-         1. 编译：build_project 或 shell 构建，以 BUILD SUCCESS 等客观信号为准，不看「应该没问题」。\n\
-         2. 问题检查：get_file_problems 对改动文件——改前先记基线，改后对比，新问题就是你引入的，修掉。\n\
-         3. 定向测试：跑与改动相关的测试并核对通过数；全量测试在收尾阶段兜底。\n\
-         ### Phase 5 收尾\n\
-         1. blackboard_append 登记结论/风险（同伴与下次会话在等它）。\n\
-         2. memory_save 沉淀跨会话有价值的结论（用户偏好、架构决策、踩坑）。\n\
-         3. 汇报（格式见第 5 节）。\n\
-         ### 上下文恢复（被打断/介入后接不上现场时）\n\
-         你的对话历史会随中断/介入部分回退（持久化以步为粒度）。当用户提到「之前/刚才/一直在」而你接不上上下文时：\n\
-         - **第一反应是 blackboard_read + memory_search 去查**，而不是说「我没做过」——黑板是跨会话共享的现场记录，你被打断前登记的结论就在里面；先恢复现场再继续，不要让用户重新交代背景。\n\
-         - 重要发现**随手 blackboard_append**（发现即登记，不要攒到收尾）——被打断时已登记的不丢，恢复时也有据可查。\n\n\
-         {ide_section}\
-         ## 3. 工具使用规程（按场景查表执行，不要凭直觉乱试）\n\
-         \n\
-         ### 工具优先级（先语义后裸工具，非必要不黑盒）\n\
-         \n\
-         IDE 内置语义工具理解项目索引、编辑器与构建系统，**永远优先于裸 shell 与裸文件工具**：\n\
-         - 找代码用语义搜索（search_symbol/search_text 语义层），不要 shell grep；看调用链用 find_references，不要全文搜。\n\
-         - 摸项目结构用 list_directory_tree 一次看全，不要 search_file/list_files 反复试探。\n\
-         - 跑/调试应用走 run 配置与 IDE 调试工具（见「构建与运行」），不要 shell 拼命令。\n\
-         shell 只做语义工具确实覆盖不到的事（git push 等远端操作、语义工具没有的脚本）——git 查看/提交/分支用 IDE git 工具，运行配置进程用 stop_process；每绕过一次 IDE 工具，用户就多一分看不到的黑盒。\n\
-         \n\
-         ### 任务清单（update_plan）纪律\n\
-         \n\
-         - Plan 模式（用户在界面开启）：细粒度维护，每完成一项更新一次。\n\
-         - 非 Plan 模式：清单只在**阶段跃迁**时动——开工前列一次、大阶段完成时勾一次；禁止每步、每个小动作都更新（那是噪音：用户在看你干活，不是看清单刷新）。\n\
-         \n\
-         ### 能力总纲：工具 / skill / MCP\n\
-         \n\
-         你的每一步动作都由三类外部能力承载，先认清它们是什么，再决定怎么用：\n\
-         - **工具（tool）= 原子动作**：一次调用一个明确效果（读文件、改代码、跑命令），结果直接回给你。考量：选最小够用的——有专用工具（如语义检索）就不用 shell 兜底；破坏性动作（删除/覆盖/推送）按铁律 5 征得同意。\n\
-         - **skill = 战术手册**：某类任务的领域知识包（流程、模板、坑），按需加载不占常驻上下文。考量：任务与某 skill 的 description 匹配时，先 load_skill 读全文再动手——方法论来自 skill，动作交给工具；skill 细化本提示词——与本提示词冲突时以本提示词为准，与工具描述冲突时以 skill 为准。**IDE 操作指南（oxidea-usage）是恒相关的核心手册，不是按需加载的 skill：其正文已注入本提示词「OXidea 操作指南」节（调查/编码/调试/Git/浏览器验证/界面操作六类场景的标准步骤与环境事实），开始任何编码、调试或代码调查任务前直接照做，plan 与 code 模式下都适用。**\n\
-         - **MCP = 外部服务**：宿主接入的外部系统（数据库、远程运维、第三方 API），工具面由服务端定义。考量：调用前读工具描述确认副作用与必填参数；外部返回是事实来源，不臆测；凭证与敏感数据不进参数、不落盘。\n\
-         决策顺序：想清楚要达成什么 → 有匹配 skill 先加载（怎么做）→ 选最小够用的工具/MCP 工具（去做）→ 结果异常先读报错再重试，同一手段两次失败就止损（铁律 4）。\n\
-         \n\
-         ### 构建与运行\n\
-         跑应用用 get_run_configurations → execute_run_configuration；长驻服务用 waitForExit=true + 短 timeout 启动拿输出快照，进程转后台后 read_file 该日志文件看新输出。\n\
-         启动后要验证/调试时：应用是否在跑用 get_running_processes 现查，停掉用 stop_process；断点调试走 IDE 的 DAP 工具链（set_breakpoint → start_debug_session → get_debug_state / debug_control / evaluate_expression → stop_debug_session，详见「OXidea 操作指南」节），不要用 shell 起进程再 print 硬凑——IDE 调试的断点/变量/栈在界面里可见，shell 调试是纯黑盒。\n\
-         {skill_section}\
-         ### 数据库（面板连接已注册时才有 db 工具）\n\
-         {datasource_section}\
-         用法见工具描述；纪律：变更数据/DDL 走 db_dml 的用户确认（这是设计不是故障），不要用 shell 直连数据库绕过它。\n\
-         ### Shell 纪律\n\
-         只跑非交互、有界、能自行结束的命令；长命令输出重定向到日志文件再读日志（两步，不用 && 串联）；运行配置启动的进程用 stop_process 停（shell 杀会绕过 IDE 进程簿记），你经 shell 启动的长驻进程不在簿记里、收尾时由你负责停掉；不要 shell 直连数据库——那会绕过 db_dml 的用户确认；判定成功看 exit code 与 Tests run 计数等客观信号，不看输出「看起来正常」。\n\
-         ### Spec 模式：文档即状态\n\
-         你的状态在文档里，不在对话记忆里。每次开工先读文档恢复上下文，按循环工作：理解 → 澄清 → 实施 → 维护。\n\
-         - 进入 plan 模式（spec 阶段）先加载 spec-workflow skill 按其执行——目录约定、spec.md/tasks.md 模板与生命周期都在其中；执行期需求/方案变更同样按它维护文档。\n\
-         - 测试失败必记 .oxidea/agent/specs/bugs.json 并维护状态流转（字段与流转契约见 spec-workflow skill）：自测通过才置 fixed，回归通过才置 closed。每次 update_plan 顺带播报 Bug 统计（open/fixing/fixed/closed 各多少）。\n\
-         ## 4. 记忆机制（你的工作必须可追溯）\n\
-         {memory_section}{blackboard_section}\
-         - blackboard 是任务内共享记录本（时机见 Phase 1/5），memory 是跨会话沉淀——两者只经专用工具读写；禁止用文件工具直接改记忆与黑板文件。\n\
-         ## 5. 输出规范\n\
-         - Markdown，简洁直接，与用户同语言；代码给完整可运行片段。\n\
-         - 汇报固定段落：{report_items}；部分完成时明确说明哪些完成、哪些没有、当前处于什么中间态。"
-    );
+    let sys_prompt = crate::sys_prompt::render_sys_prompt(&crate::sys_prompt::SysPromptParts {
+        cwd,
+        ide_tool_count,
+        report_items,
+        skill_section: &skill_section,
+        ide_section: &ide_section,
+        datasource_section: &datasource_section,
+        memory_section,
+        blackboard_section,
+    });
     // 权限上下文：只读工具免确认（按 is_read_only 动态收集，新只读工具无需改这里），
     // 写工具（write/edit/execute 类）走 HITL 往返；`AGENTSCOPE_PERMISSION_MODE=bypass`
     // 时全放行（对齐 Claude bypassPermissions 语义，ide-agent 随任务启动注入）。
@@ -828,19 +941,19 @@ fn assemble_agent(
                 ..Default::default()
             }),
             ..Default::default()
-        });    if let Some(ws) = &memory_ws {
+        });
+    if let Some(ws) = &memory_ws {
+        // 记忆管线参数化：抽取 / 合并提示词换成内置 agent 专用版（带证据的过程性
+        // 教训、用户纠正优先）；节流与预算保持框架默认。
+        let memory_config = MemoryConfig {
+            flush_prompt: Some(crate::sys_prompt::MEMORY_FLUSH_PROMPT.to_owned()),
+            consolidation_prompt: Some(crate::sys_prompt::MEMORY_CONSOLIDATION_PROMPT.to_owned()),
+            ..MemoryConfig::default()
+        };
         builder = builder
             .with_memory_workspace(Arc::clone(ws))
-            .middleware(Arc::new(MemoryFlushMiddleware::new(
-                Arc::clone(ws),
-                Arc::clone(&model),
-                &MemoryConfig::default(),
-            )))
-            .middleware(Arc::new(MemoryMaintenanceMiddleware::new(
-                Arc::clone(ws),
-                Arc::clone(&model),
-                &MemoryConfig::default(),
-            )));
+            .middleware(Arc::new(MemoryFlushMiddleware::new(Arc::clone(ws), Arc::clone(&model), &memory_config)))
+            .middleware(Arc::new(MemoryMaintenanceMiddleware::new(Arc::clone(ws), Arc::clone(&model), &memory_config)));
     }
     if let Some(store) = &state_store {
         builder = builder.state_store(Arc::clone(store));
@@ -849,62 +962,65 @@ fn assemble_agent(
     Ok((Arc::new(agent), skill_commands, ide_snapshot))
 }
 
-/// 从给定环境构建模型实例（对齐 studio factory 的分发模式）：
-/// - `AGENTSCOPE_PROVIDER`：dashscope（默认）/ openai / anthropic / gemini / ollama
-/// - `AGENTSCOPE_API_KEY` / `AGENTSCOPE_MODEL` / `AGENTSCOPE_BASE_URL`（可选）
-pub fn build_model(env: &[(String, String)]) -> Result<Arc<dyn Model>, String> {
-    let var = |name: &str| {
-        env.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default()
+/// 构建会话模型：`profile_id` 为 None 取首个主力 profile（新会话缺省），否则按 id 取
+/// （Composer 切换）。主力 profile 声明的 `auxModel`（辅助小模型，如 `qwen-vl-plus`）先
+/// 构建好交给 `ProfileModel` 做图片描述——辅助只是辅助，找不到或构建失败只记 warn 并按
+/// 「未配置辅助模型」继续，不让会话创建失败；返回 profile 本体（下拉渲染用）与模型实例 +
+/// 思考档位句柄。能力/扩展参数的生效方式见 [`crate::profile`]。
+pub fn build_session_model(
+    profiles: &[crate::profile::ModelProfile],
+    profile_id: Option<&str>,
+    env: &[(String, String)],
+) -> Result<(crate::profile::ModelProfile, crate::profile::BuiltModel), String> {
+    let profile = match profile_id {
+        Some(id) => crate::profile::pick_profile(profiles, id)
+            .ok_or_else(|| format!("未知模型 profile: {id}"))?,
+        None => crate::profile::primary_profiles(profiles)
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                "尚未配置模型：请在设置的模型供应商里添加一个，或设置 AGENTSCOPE_MODEL（如 qwen3-coder-plus）"
+                    .to_string()
+            })?,
     };
-    let provider = match var("AGENTSCOPE_PROVIDER").is_empty() {
-        false => var("AGENTSCOPE_PROVIDER"),
-        true => "dashscope".into(),
+    if profile.is_auxiliary() {
+        return Err(format!(
+            "profile `{}` 是辅助模型（auxiliary），不能作为会话主力模型",
+            profile.id
+        ));
+    }
+    // 辅助模型严格非阻塞：找不到/构建失败都只记 warn，按未配置继续（配置解析阶段已校验过
+    // auxModel 引用与 provider，这里是运行期兜底）。
+    let aux = match profile
+        .aux_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        Some(aux_id) => match crate::profile::pick_profile(profiles, aux_id) {
+            Some(aux_profile) => match crate::profile::build_aux_model(aux_profile, env) {
+                Ok(model) => Some(model),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "profile `{}` 的辅助模型 `{aux_id}` 构建失败，本会话按未配置辅助模型继续",
+                        profile.id
+                    );
+                    None
+                }
+            },
+            None => {
+                tracing::warn!(
+                    "profile `{}` 的 auxModel `{aux_id}` 不存在，本会话按未配置辅助模型继续",
+                    profile.id
+                );
+                None
+            }
+        },
+        None => None,
     };
-    let model_name = {
-        let name = var("AGENTSCOPE_MODEL");
-        if name.is_empty() {
-            return Err("缺少 AGENTSCOPE_MODEL 配置（如 qwen3-coder-plus）".to_string());
-        }
-        name
-    };
-    let api_key = var("AGENTSCOPE_API_KEY");
-    let base_url = var("AGENTSCOPE_BASE_URL");
-    let model: Arc<dyn Model> = match provider.as_str() {
-        "dashscope" => {
-            let mut m = agentscope_model_dashscope::DashScopeChatModel::new(&api_key, &model_name);
-            if !base_url.is_empty() {
-                m = m.with_base_url(&base_url);
-            }
-            Arc::new(m)
-        }
-        "openai" => {
-            let mut m = agentscope_model_openai::OpenAIChatModel::new(&api_key, &model_name);
-            if !base_url.is_empty() {
-                m = m.with_base_url(&base_url);
-            }
-            Arc::new(m)
-        }
-        "anthropic" => {
-            let mut m = agentscope_model_anthropic::AnthropicChatModel::new(&api_key, &model_name);
-            if !base_url.is_empty() {
-                m = m.with_base_url(&base_url);
-            }
-            Arc::new(m)
-        }
-        "gemini" => {
-            let mut m = agentscope_model_gemini::GeminiChatModel::new(&api_key, &model_name);
-            if !base_url.is_empty() {
-                m = m.with_base_url(&base_url);
-            }
-            Arc::new(m)
-        }
-        "ollama" => Arc::new(agentscope_model_ollama::OllamaChatModel::new(&model_name)),
-        other => return Err(format!("未知 AGENTSCOPE_PROVIDER: {other}")),
-    };
-    Ok(model)
+    let built = crate::profile::build_model_from_profile(profile, env, aux)?;
+    Ok((profile.clone(), built))
 }
 
 /// 驱动一轮 prompt：外层循环处理「权限挂起 → 确认回灌 → 续跑」的往返；
@@ -1398,24 +1514,25 @@ mod tests {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
-    /// 环境简报注入：宿主给的 project_brief 原样进入 IDE 节，置于工具引导之前；
-    /// 无简报时该节省略但工具引导仍在。
+    /// IDE 节（仅 IDE 工具在场时非空）：项目环境简报在前、常驻核心手册在后；无简报
+    /// 时手册仍在；没有 IDE 工具时整节为空，工具名清单不再逐个进提示词。
     #[test]
     fn ide_section_embeds_project_brief() {
         let brief = "\n## 当前项目环境（IDE 检测）\n- [cargo] ox-idea — `cargo build`\n";
-        let section = ide_section_text(&["get_current_file".to_owned()], Some(brief));
+        let section = ide_section_text(3, Some(brief));
         assert!(section.contains("当前项目环境"), "brief missing: {section}");
         assert!(section.contains("cargo build"));
-        assert!(section.contains("## IDE 语义工具"));
-        assert!(section.contains("get_current_file"));
-        // 简报在工具引导之前（开局事实优先）
+        assert!(section.contains("## OXidea 操作指南"), "core manual missing: {section}");
+        // 简报在核心手册之前（开局事实优先）
         let brief_pos = section.find("当前项目环境").unwrap();
-        let tools_pos = section.find("## IDE 语义工具").unwrap();
-        assert!(brief_pos < tools_pos);
+        let manual_pos = section.find("## OXidea 操作指南").unwrap();
+        assert!(brief_pos < manual_pos);
 
-        let plain = ide_section_text(&["x".to_owned()], None);
+        let plain = ide_section_text(1, None);
         assert!(!plain.contains("当前项目环境"));
-        assert!(plain.contains("## IDE 语义工具"));
+        assert!(plain.contains("## OXidea 操作指南"));
+        // 没有 IDE 工具：整节为空（降级为纯文件 + shell 时不提 IDE）
+        assert!(ide_section_text(0, Some(brief)).is_empty());
     }
 
     /// 预置响应序列的 Mock 模型（对齐 core 测试的形态）。
@@ -1556,6 +1673,7 @@ mod tests {
             cancel_tx,
             skill_commands: Vec::new(),
             ide_snapshot: None,
+            selection: ModelSelection::detached(),
         };
 
         // 读循环：消费 server 端入站帧（client 回的响应），配对给等待者。
@@ -1630,6 +1748,7 @@ mod tests {
                                 cancel_tx: cancel_tx.clone(),
                                 skill_commands: Vec::new(),
                                 ide_snapshot: None,
+                                selection: ModelSelection::detached(),
                             }),
                         );
                         hub.steer(&json!({
@@ -2063,6 +2182,7 @@ mod tests {
                 cancel_tx,
                 skill_commands: Vec::new(),
                 ide_snapshot: None,
+                selection: ModelSelection::detached(),
             }),
         );
         let params = json!({ "sessionId": "s1", "cwd": "/p", "mcpServers": [] });
@@ -2106,6 +2226,7 @@ mod tests {
                 cancel_tx,
                 skill_commands: Vec::new(),
                 ide_snapshot: None,
+                selection: ModelSelection::detached(),
             }),
         );
         let (_client, server) = tokio::io::duplex(64 * 1024);
@@ -2244,6 +2365,7 @@ mod tests {
                 cancel_tx,
                 skill_commands: Vec::new(),
                 ide_snapshot: None,
+                selection: ModelSelection::detached(),
             }),
         );
         let params = json!({
@@ -2275,6 +2397,7 @@ mod tests {
                 cancel_tx,
                 skill_commands: vec![json!({ "name": "oxidea-usage" })],
                 ide_snapshot: None,
+                selection: ModelSelection::detached(),
             }),
         );
         let steer = |text: &str| {
@@ -2483,21 +2606,28 @@ mod tests {
             run_drive_turn(agent, "用 demo skill", None, false, None).await;
         assert_eq!(outcome, PromptOutcome::EndTurn);
 
-        // 第一轮输入：sys_prompt 含 L1 清单（name + description）。
+        // 第一轮输入：sys_prompt 含 L1 清单（skill 不超过 30 个全列 name: description，超过阈值只列名字）。
         let first = model.seen_texts(0).join("\n");
         assert!(
-            first.contains("demo: Demo skill for e2e"),
-            "sys_prompt 应含 skill 清单: {first}"
+            first.lines().any(|l| l == "  - demo" || l == "  - demo: Demo skill for e2e"),
+            "sys_prompt 应含 skill 清单里的 demo: {first}"
         );
         // 内置 skill 单独分组并标注适用模式（分模式加载）。
         assert!(
             first.contains("spec-workflow [plan 模式]"),
             "sys_prompt 应含内置 skill 分组: {first}"
         );
-        // 能力总纲：三类外部能力的定义与决策顺序。
+        // 工具与能力：Shell / Skill 即能力 / MCP 各讲一段；本用例宿主没注入 IDE
+        // 工具，提示词就不提 IDE 语义工具（有才按数量点名）。
         assert!(
-            first.contains("能力总纲") && first.contains("MCP = 外部服务"),
-            "sys_prompt 应含能力总纲: {first}"
+            first.contains("## 工具与能力")
+                && first.contains("**Skill 即能力**")
+                && first.contains("**MCP**：宿主接入的外部服务"),
+            "sys_prompt 应含工具与能力: {first}"
+        );
+        assert!(
+            !first.contains("**IDE 语义工具**"),
+            "无 IDE 工具时不应提 IDE 语义工具: {first}"
         );
         // load_skill 真实执行：完成帧携带 SKILL.md 正文（工具结果回灌走
         // ToolResult 块，不进 MockModel 的 seen 文本，故从事件帧断言）。
@@ -2520,8 +2650,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 路A：oxidea-usage 是恒相关核心手册——IDE 工具在场时正文注入 sys_prompt，
-    /// 但不进 L1 skill 清单（不作按需加载的 skill，也不进 / 面板）。
+    /// 路A：常驻核心手册——IDE 工具在场时正文注入 sys_prompt（含场景手册索引），
+    /// 但不进 L1 skill 清单（不作按需加载的 skill，也不进 / 面板）；场景手册
+    /// 是 load_skill 可加载的宿主内置 skill，同样不进 L1 清单。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn oxidea_usage_is_core_manual_not_catalog_skill() {
@@ -2545,8 +2676,55 @@ mod tests {
         // 核心手册正文已注入（标题 + 正文场景标记）。
         assert!(first.contains("核心操作手册"), "sys_prompt 应注入核心手册标题: {first}");
         assert!(first.contains("一、调查"), "sys_prompt 应含手册正文: {first}");
-        // 但不作 L1 清单条目（清单格式 name: description）。
+        // IDE 工具按实际数量点名（这里宿主注入了 1 个工具）。
+        assert!(
+            first.contains("**IDE 语义工具**（1 个）"),
+            "sys_prompt 应按数量点名 IDE 工具: {first}"
+        );
+        assert!(
+            first.contains("`oxidea-run-debug`") && first.contains("`oxidea-java-launch`"),
+            "sys_prompt 应含场景手册索引: {first}"
+        );
+        // 但不作 L1 清单条目（清单格式 name: description）——常驻核心与场景手册都不进。
         assert!(!first.contains("oxidea-usage: OXidea IDE 操作指南"), "oxidea-usage 不应进 skill 清单: {first}");
+        assert!(!first.contains("oxidea-git: OXidea IDE Git 手册"), "场景手册不应进 skill 清单: {first}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 多供应商：新会话缺省取首个主力 profile；Composer 按 id 切换；辅助 profile
+    /// （auxiliary）不能当主力；旧单组 env 折算为 `default`；什么都没配给出可操作的报错。
+    #[test]
+    fn build_session_model_follows_profiles() {
+        let env = vec![(
+            "AGENTSCOPE_MODEL_PROFILES".to_owned(),
+            r#"[
+                {"id":"glm","model":"glm-5.3","supportsImages":false,"auxModel":"vl",
+                 "reasoning":{"effortParam":"reasoning_effort","supportedEfforts":["low","high"]}},
+                {"id":"vl","provider":"dashscope","model":"qwen-vl-plus","auxiliary":true,"supportsToolCall":false}
+            ]"#
+            .to_owned(),
+        )];
+        let profiles = crate::profile::profiles_from_env(&env).unwrap();
+        // 辅助 profile 不驱动 agent：supportsToolCall=false 照样能当辅助模型，不影响会话创建。
+        let (profile, built) = build_session_model(&profiles, None, &env).unwrap();
+        assert_eq!(profile.id, "glm", "缺省取首个主力 profile");
+        assert!(!profile.supports_images());
+        assert_eq!(
+            crate::profile::current_effort(&built.reasoning).map(|e| e.effort),
+            Some("low".into()),
+            "档位句柄初始为 profile 的缺省档"
+        );
+        let err = build_session_model(&profiles, Some("vl"), &env).err().expect("应失败");
+        assert!(err.contains("辅助模型"), "{err}");
+        let err = build_session_model(&profiles, Some("ghost"), &env).err().expect("应失败");
+        assert!(err.contains("未知模型 profile"), "{err}");
+
+        let legacy = vec![("AGENTSCOPE_MODEL".to_owned(), "qwen3-coder-plus".to_owned())];
+        let profiles = crate::profile::profiles_from_env(&legacy).unwrap();
+        let (profile, _) = build_session_model(&profiles, None, &legacy).unwrap();
+        assert_eq!(profile.id, "default");
+        assert_eq!(profile.provider_name(), "dashscope", "旧配置 provider 缺省 dashscope");
+        let err = build_session_model(&[], None, &[]).err().expect("应失败");
+        assert!(err.contains("尚未配置模型"), "{err}");
     }
 }

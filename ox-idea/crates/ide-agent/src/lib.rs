@@ -514,6 +514,31 @@ impl AgentManager {
         Ok(timeline.entries.clone())
     }
 
+    /// The tasks of the project, newest first. Read-only: unlike `subscribe`, the window's
+    /// event sink is left alone (the built-in agent's `agent_list_tasks` tool).
+    pub fn tasks(&self) -> Vec<AgentTask> {
+        // Clone the handles first so the task lock is taken after the map lock is released
+        // (the same order `entries` uses).
+        let live: Vec<Arc<Task>> = self.tasks.read().values().cloned().collect();
+        let mut tasks: Vec<AgentTask> = live.iter().map(|task| task.state.lock().task.clone()).collect();
+        tasks.sort_by(|a, b| b.created_ms.total_cmp(&a.created_ms));
+        tasks
+    }
+
+    /// Where the full output of tool call `tool_call_id` of task `id` spilled
+    /// (`outputs/<task>/<call id>.txt` beside the task store; a truncation notice points at
+    /// it). The file exists only when that output was truncated.
+    pub fn output_path(&self, id: &str, tool_call_id: &str) -> IdeResult<PathBuf> {
+        let task = self.task(id)?;
+        Ok(self
+            .shared
+            .paths
+            .store_dir
+            .join("outputs")
+            .join(&task.id)
+            .join(timeline::spill_name(tool_call_id)))
+    }
+
     /// Creates the task (and its worktree) and sends `req.prompt` as its first message.
     pub async fn create(&self, req: NewAgentTask) -> IdeResult<AgentTask> {
         let spec = self

@@ -36,38 +36,47 @@ use crate::task::{TaskDelivery, TaskRepository, TaskStatus};
 pub const MAX_TASK_SUMMARY_ENTRIES: usize = 10;
 
 /// 单条投递提醒最多聚合的任务数（对应 Java `MAX_DELIVERIES_PER_REMINDER`）；
-/// 超出部分在尾行提示「还有 N 条——调用 task_list() 查看」。
+/// 超出部分在尾行提示「还有 N 条」，工具面有任务工具时再提示调用 task_list() 查看。
 pub const MAX_DELIVERIES_PER_REMINDER: usize = 10;
 
 /// 稳定的子代理使用指引段（对应 Java `SUBAGENT_SECTION_TEMPLATE`）。
 /// `{spawn}` / `{send}` / `{list}` 为工具名占位（默认模式 agent_spawn /
-/// agent_send / agent_list；session 模式为 sessions_*，本批未接线）。
+/// agent_send / agent_list；session 模式为 sessions_*，本批未接线）；`{tasks}`
+/// 为任务工具一句——工具面装配了任务工具才渲染（见 [`render_subagent_section`]）。
 const SUBAGENT_SECTION_TEMPLATE: &str = r#"
 ## Subagents（委派执行）
 
-除工具 / skill / MCP 外，你还可以把任务委派给 subagent——隔离上下文的执行者：它看不到你的对话历史，过程与结果用户也看不到，必须由你转述。
-- 何时委派：任务复杂且可独立交付、可并行、或需要隔离上下文（大量读取/研究）时；简单任务（几次工具调用就能完成）自己做，不为用而用。
+可以把任务委派给 subagent——隔离上下文的执行者：它看不到你的对话历史，过程与结果用户也看不到，必须由你转述。
+- 何时委派：可独立交付、可并行、或需要隔离上下文（大量读取/研究）；几次工具调用能做完的自己做完，不为用而用。
 - 派发纪律：同一阶段的子任务在同一轮用 {spawn} 一次性全派（并发执行），全部返回后统一验收——派一个等一个会让并行退化成串行；label 必传且按「agentId-阶段号」命名（如 coder-s2），不传 label 的同名派发会被判定为同一实例；任务描述带齐上下文（相关路径、已确认事实、不用再查的部分）与可验证的交付物。追加指令用 {send}，在途实例用 {list} 查。
-- 返回异常（被截断、内容偏短、明显没做完）时，先查它落盘的中间产物再决定续派或重派，不原样重试；同一子代理最多 2 次，仍不达标自己接手。
-- 后台任务：timeout_seconds=0 转后台拿 task_id，完成后结果自动推送给你；task_list 查在途任务，task_cancel 取消。同步派发超时不会丢任务——自动转后台，不要重试同一任务。
-- 工具参数细节（agent_key 格式、等待语义、task_output 用法）见各工具描述。
+- 返回异常（被截断、明显没做完）：先查它落盘的中间产物，再续派或重派，不原样重试；同一子代理最多 2 次，仍不达标自己接手。
+- 后台：timeout_seconds=0 转后台拿 task_id，完成后结果自动推送给你；同步派发超时不会丢任务——自动转后台，不要重试同一任务。{tasks}
 "#;
 
 /// 渲染 `## Subagents` 指引段（对应 Java `renderSubagentSection`）。
 ///
 /// 只含按配置稳定的指引；易变的代理目录与任务摘要走尾状态消息
 /// （见 [`build_subagent_state_msg`]），保证系统头跨步字节稳定。
+/// `task_tools`：工具面是否装配了任务工具（task_list / task_cancel /
+/// task_output / wait_async_results）——提示词承诺了工具面没有的工具，模型
+/// 就会照着调不存在的工具，所以只提真有的。
 #[must_use]
-pub fn render_subagent_section(session_mode: bool) -> String {
+pub fn render_subagent_section(session_mode: bool, task_tools: bool) -> String {
     let (spawn, send, list) = if session_mode {
         ("sessions_spawn", "sessions_send", "sessions_list")
     } else {
         ("agent_spawn", "agent_send", "agent_list")
     };
+    let tasks = if task_tools {
+        "task_list 查在途任务，task_cancel 取消。"
+    } else {
+        ""
+    };
     SUBAGENT_SECTION_TEMPLATE
         .replace("{spawn}", spawn)
         .replace("{send}", send)
         .replace("{list}", list)
+        .replace("{tasks}", tasks)
 }
 
 /// 把 `extra` 拼进首条 SYSTEM 消息；无 SYSTEM 消息时在头部插入一条
@@ -179,9 +188,10 @@ pub fn state_literal(status: TaskStatus) -> &'static str {
 
 /// 构造聚合的 `<system-reminder>` 投递消息（对应 Java `buildDeliveryReminder`）：
 /// 把「已终态未投递」的后台任务面呈给 LLM。最多
-/// [`MAX_DELIVERIES_PER_REMINDER`] 条，超出部分在尾行提示。
+/// [`MAX_DELIVERIES_PER_REMINDER`] 条，超出部分在尾行提示；尾行的
+/// task_list / task_output 指引只在工具面装配了任务工具（`task_tools`）时给。
 #[must_use]
-pub fn build_delivery_reminder(deliveries: &[TaskDelivery]) -> Msg {
+pub fn build_delivery_reminder(deliveries: &[TaskDelivery], task_tools: bool) -> Msg {
     let total = deliveries.len();
     let shown = total.min(MAX_DELIVERIES_PER_REMINDER);
     let mut sb = String::from("<system-reminder>\n");
@@ -224,12 +234,19 @@ pub fn build_delivery_reminder(deliveries: &[TaskDelivery]) -> Msg {
         sb.push_str("</task>\n");
     }
     if total > shown {
-        sb.push_str(&format!(
-            "\n... and {} more — call task_list() to inspect.\n",
-            total - shown
-        ));
+        let more = if task_tools {
+            format!(
+                "\n... and {} more — call task_list() to inspect.\n",
+                total - shown
+            )
+        } else {
+            format!("\n... and {} more.\n", total - shown)
+        };
+        sb.push_str(&more);
     }
-    sb.push_str("\nIf you need a single task's full output, call task_output(task_id=..., block=false).\n");
+    if task_tools {
+        sb.push_str("\nIf you need a single task's full output, call task_output(task_id=..., block=false).\n");
+    }
     sb.push_str("</system-reminder>");
     synthetic_user_msg(sb, "task_delivery")
 }
@@ -237,11 +254,14 @@ pub fn build_delivery_reminder(deliveries: &[TaskDelivery]) -> Msg {
 /// 构造当前会话的在途任务摘要（对应 Java `buildTaskSummary`）；无可见任务时
 /// 返回 `None`。已投递的终态任务被过滤——它们已作为 `<system-reminder>` 进了
 /// 对话历史，重复罗列只会浪费 token 并诱导 LLM 重新拉取结果。
+/// 尾部的 task_list / task_output 指引只在 `task_tools`（工具面装配了任务工具）
+/// 时给。
 #[must_use]
 pub fn build_task_summary(
     repo: &dyn TaskRepository,
     ctx: &RuntimeContext,
     session_id: &str,
+    task_tools: bool,
 ) -> Option<String> {
     let tasks = repo.list_tasks(ctx, session_id, None);
     if tasks.is_empty() {
@@ -268,10 +288,13 @@ pub fn build_task_summary(
     let mut sb = String::from("\n### Async tasks (current session)\n");
     for (count, task) in visible.iter().enumerate() {
         if count >= MAX_TASK_SUMMARY_ENTRIES {
-            sb.push_str(&format!(
-                "- ... ({} more — use task_list() to see all)\n",
-                visible.len() - MAX_TASK_SUMMARY_ENTRIES
-            ));
+            let more = visible.len() - MAX_TASK_SUMMARY_ENTRIES;
+            let line = if task_tools {
+                format!("- ... ({more} more — use task_list() to see all)\n")
+            } else {
+                format!("- ... ({more} more)\n")
+            };
+            sb.push_str(&line);
             break;
         }
         let record = task.record.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,10 +308,14 @@ pub fn build_task_summary(
         sb.push_str(&format_epoch_short(record.created_at));
         sb.push('\n');
     }
-    sb.push_str(
+    let footer = if task_tools {
         "(Completed/failed/cancelled tasks are pushed back to you as <system-reminder> blocks, \
-         not listed here — no need to call task_output unless you need the full payload.)\n",
-    );
+         not listed here — no need to call task_output unless you need the full payload.)\n"
+    } else {
+        "(Completed/failed/cancelled tasks are pushed back to you as <system-reminder> blocks \
+         and are not listed here.)\n"
+    };
+    sb.push_str(footer);
     Some(sb)
 }
 
@@ -312,20 +339,25 @@ pub struct SubagentsMiddleware {
     agent_slot: Arc<std::sync::OnceLock<std::sync::Weak<ReActAgent>>>,
     manager: Arc<DefaultAgentManager>,
     task_repository: Arc<dyn TaskRepository>,
+    /// 工具面是否装配了任务工具——指引段与提醒只提真有的工具。
+    task_tools: bool,
 }
 
 impl SubagentsMiddleware {
     /// 新建中间件（对应 Java 默认模式构造器；session 模式本批未接线）。
     ///
-    /// delegate 引用由 [`Self::bind_agent`] 在装配完成后回填。
+    /// delegate 引用由 [`Self::bind_agent`] 在装配完成后回填；`task_tools`：
+    /// 工具面是否装配了任务工具（见同名字段）。
     pub fn new(
         manager: Arc<DefaultAgentManager>,
         task_repository: Arc<dyn TaskRepository>,
+        task_tools: bool,
     ) -> Self {
         Self {
             agent_slot: Arc::new(std::sync::OnceLock::new()),
             manager,
             task_repository,
+            task_tools,
         }
     }
 
@@ -378,7 +410,7 @@ impl Middleware for SubagentsMiddleware {
         let pending = self.task_repository.find_pending_deliveries(ctx, &session_id);
         let mut messages = input.messages;
         if !pending.is_empty() {
-            let delivery_msg = build_delivery_reminder(&pending);
+            let delivery_msg = build_delivery_reminder(&pending, self.task_tools);
             // 先持久化（写 context），成功后再标记——顺序保证崩溃只产生
             // 重复投递（冗余但安全），不会丢消息。
             self.append_delivery_to_context(ctx, &session_id, &delivery_msg);
@@ -392,10 +424,16 @@ impl Middleware for SubagentsMiddleware {
         }
 
         // 稳定指引段 → 首条 SYSTEM 消息（字节稳定，prefix-cache 友好）。
-        let mut messages = prepend_to_system_message(messages, &render_subagent_section(false));
+        let mut messages =
+            prepend_to_system_message(messages, &render_subagent_section(false, self.task_tools));
 
         // 易变状态 → 尾消息（每轮重建，不累积）。
-        let task_summary = build_task_summary(self.task_repository.as_ref(), ctx, &session_id);
+        let task_summary = build_task_summary(
+            self.task_repository.as_ref(),
+            ctx,
+            &session_id,
+            self.task_tools,
+        );
         if let Some(state_msg) = build_subagent_state_msg(&self.manager, task_summary.as_deref()) {
             messages.push(state_msg);
         }
@@ -471,7 +509,7 @@ mod tests {
 
     #[test]
     fn render_subagent_section_uses_default_tool_names() {
-        let section = render_subagent_section(false);
+        let section = render_subagent_section(false, true);
         assert!(section.starts_with("\n## Subagents"));
         // 工具名占位渲染 + 方法论要点
         assert!(section.contains("用 agent_spawn 一次性全派"));
@@ -479,9 +517,16 @@ mod tests {
         assert!(section.contains("在途实例用 agent_list 查"));
         assert!(section.contains("label 必传"));
         // session 模式换名
-        let session = render_subagent_section(true);
+        let session = render_subagent_section(true, true);
         assert!(session.contains("sessions_spawn"));
         assert!(!session.contains("用 agent_spawn 一次性全派"));
+        // 任务工具一句只在工具面真有任务工具时出现
+        assert!(section.contains("task_list 查在途任务"));
+        let bare = render_subagent_section(false, false);
+        assert!(bare.contains("不要重试同一任务。"));
+        assert!(!bare.contains("task_list"));
+        assert!(!bare.contains("task_output"));
+        assert!(!bare.contains("task_cancel"));
     }
 
     #[test]
@@ -576,7 +621,7 @@ mod tests {
                 completed_at: None,
             },
         ];
-        let msg = build_delivery_reminder(&deliveries);
+        let msg = build_delivery_reminder(&deliveries, true);
         let text = msg.text();
         assert!(text.starts_with("<system-reminder>\n2 background subagent tasks have"));
         assert!(text.contains("<task id=\"t1\" state=\"completed\" agent=\"worker\">"));
@@ -597,7 +642,7 @@ mod tests {
                 completed_at: None,
             })
             .collect();
-        let text = build_delivery_reminder(&many).text();
+        let text = build_delivery_reminder(&many, true).text();
         assert!(text.contains(&format!(
             "... and {extra} more — call task_list() to inspect."
         )));
@@ -606,6 +651,14 @@ mod tests {
         let first_hidden = format!("id=\"t{}\"", MAX_DELIVERIES_PER_REMINDER);
         assert!(text.contains(&last_shown));
         assert!(!text.contains(&first_hidden));
+        // 工具面没有任务工具：尾行与 task_output 指引都不点名工具
+        let bare = build_delivery_reminder(&many, false).text();
+        assert!(bare.contains(&format!("... and {extra} more.")));
+        assert!(!bare.contains("task_list"));
+        assert!(!bare.contains("task_output"));
+        let single = build_delivery_reminder(&deliveries, false).text();
+        assert!(single.contains("<task_result>\ndone!\n</task_result>"));
+        assert!(!single.contains("task_output"));
     }
 
     #[tokio::test]
@@ -615,7 +668,7 @@ mod tests {
         let repo = WorkspaceTaskRepository::new(manager.clone(), "parent");
         let ctx = RuntimeContext::new().with_session_id("sess-1");
         // 无任务 → None
-        assert!(build_task_summary(&repo, &ctx, "sess-1").is_none());
+        assert!(build_task_summary(&repo, &ctx, "sess-1", true).is_none());
         // 提交两个任务（一个已投递）
         repo.put_task(
             &ctx,
@@ -639,11 +692,17 @@ mod tests {
         .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         repo.mark_delivered(&ctx, "sess-1", "t1");
-        let summary = build_task_summary(&repo, &ctx, "sess-1").unwrap();
+        let summary = build_task_summary(&repo, &ctx, "sess-1", true).unwrap();
         assert!(summary.contains("### Async tasks (current session)"));
+        assert!(summary.contains("no need to call task_output"));
         assert!(!summary.contains("task_id: t1"), "delivered task must be skipped");
         assert!(summary.contains("task_id: t2"));
         assert!(summary.contains("status: completed"));
+        // 工具面没有任务工具：摘要照样列在途任务，但不点名任务工具
+        let bare = build_task_summary(&repo, &ctx, "sess-1", false).unwrap();
+        assert!(bare.contains("task_id: t2"));
+        assert!(!bare.contains("task_output"));
+        assert!(!bare.contains("task_list"));
         repo.shutdown();
         std::fs::remove_dir_all(&workspace).ok();
     }
