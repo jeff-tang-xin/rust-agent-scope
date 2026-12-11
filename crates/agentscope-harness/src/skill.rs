@@ -59,6 +59,17 @@ impl AgentSkill {
         self.scalar("description")
     }
 
+    /// 模型可否自发加载（frontmatter `disable-model-invocation`，缺省 true）。
+    ///
+    /// 对齐 Claude Code 的声明式调用控制：标 `disable-model-invocation: true` 的 skill
+    /// 仅供用户显式触发，不进 L1 清单（见 [`collect_skill_summaries`]）。
+    pub fn model_invocable(&self) -> bool {
+        !matches!(
+            self.scalar("disable-model-invocation"),
+            Some(v) if v.eq_ignore_ascii_case("true")
+        )
+    }
+
     /// SKILL.md 正文（frontmatter 之后）。
     pub fn skill_content(&self) -> &str {
         &self.skill_content
@@ -389,33 +400,16 @@ pub fn skill_section_markdown(
              {builtin_section}"
         );
     }
-    // L1 清单容量护栏：skill 少时全列（name + description）最有效；超过阈值改紧凑
-    // 模式只列名字——名字即语义，description 由 load_skill 按需披露（渐进披露的
-    // L1 再分层），避免大量 skill 把 sys_prompt 撑爆。
-    const FULL_LIST_LIMIT: usize = 30;
-    let compact = external.len() > FULL_LIST_LIMIT;
-    let (list, list_note) = if compact {
-        (
-            external.iter().map(|(n, _)| format!("  - {n}\n")).collect::<String>(),
-            format!(
-                "已安装的 skill（{} 个，仅列名字——名字即语义；需要某类能力时按名 load_skill 试读，\
-                 或用 skill_manage list 查详情）：\n",
-                external.len()
-            ),
-        )
-    } else {
-        (
-            external.iter().map(|(n, d)| format!("  - {n}: {d}\n")).collect::<String>(),
-            "已安装的 skill（name: description）：\n".to_owned(),
-        )
-    };
-    let disclosure = if compact {
-        "- 渐进披露：上面只有名字。按名字判断相关性：匹配就 load_skill 读全文（含 description \
-         与正文）；正文指向附属文件（references/scripts 等）时用 load_skill 的 path 参数读。\n"
-    } else {
-        "- 渐进披露：上面只是元数据。当前任务与某 skill 的 description 匹配时，先 load_skill \
-         读全文再按其执行；正文指向附属文件（references/scripts 等）时用 load_skill 的 path 参数读。\n"
-    };
+    // L1 清单恒为 name: description——description 是模型判断「何时该加载」的唯一索引，
+    // 只列名字等于掐掉命中信号（对齐 Claude Code：元数据常驻，正文渐进披露）。清单变长
+    // 的 token 成本是命中率的必要代价；description 本身应保持一句话（做什么 + 何时用）。
+    let list = external
+        .iter()
+        .map(|(n, d)| format!("  - {n}: {d}\n"))
+        .collect::<String>();
+    let list_note = format!("已安装的 skill（{} 个，name: description）：\n", external.len());
+    let disclosure = "- 渐进披露：上面只是元数据。当前任务与某 skill 的 description 匹配时，先 load_skill \
+                      读全文再按其执行；正文指向附属文件（references/scripts 等）时用 load_skill 的 path 参数读。\n";
     // 安装/沉淀引导：仅在工具面提供 skill_manage/propose_skill 时渲染；否则给退路。
     let manage_section = if manage_available {
         "- 安装：用户给出 skill 地址（git 仓库/目录/zip）时，下载到系统临时目录 → 审查内容 → \
@@ -447,6 +441,9 @@ pub const SKILL_FILE: &str = "SKILL.md";
 /// `(name, description)` 清单——系统提示词注入的 L1 元数据（渐进披露第一层）。
 /// 项目级在前、用户级在后；同名项目级优先（与 `load_skill` 的仓库检索顺序一致）。
 /// 解析失败的 SKILL.md 跳过（与 `WorkspaceSkillRepository::get_all_skills` 同策略）。
+/// frontmatter 标 `disable-model-invocation: true` 的也跳过：L1 是模型可见清单，该
+/// skill 仍在仓库里（`/` 显式调用与 load_skill 直读不受影响）——对齐 Claude Code 的
+/// 声明式调用控制。
 /// 宿主（acp/studio）各自调用后把结果交给 [`skill_section_markdown`] 渲染。
 pub fn collect_skill_summaries(cwd: &Path, home: Option<&Path>) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -467,6 +464,9 @@ pub fn collect_skill_summaries(cwd: &Path, home: Option<&Path>) -> Vec<(String, 
             let Ok(skill) = SkillUtil::create_from(&content, None, "workspace") else {
                 continue;
             };
+            if !skill.model_invocable() {
+                continue;
+            }
             let Some(name) = skill.name().map(str::to_owned) else {
                 continue;
             };
@@ -1234,27 +1234,18 @@ mod tests {
     // ---------- skill_section_markdown ----------
 
     #[test]
-    fn skill_section_full_list_under_threshold() {
+    fn skill_section_always_lists_name_and_description() {
+        // 对齐 Claude Code：元数据常驻——无论 skill 数量多少，L1 恒为 name: description，
+        // description 是模型判断相关性的唯一索引，不允许退化为只列名字。
         let external: Vec<(String, String)> =
-            (0..30).map(|i| (format!("skill-{i}"), format!("描述 {i}"))).collect();
+            (0..40).map(|i| (format!("skill-{i}"), format!("描述 {i}"))).collect();
         let s = skill_section_markdown(&external, true);
-        assert!(s.contains("skill-0: 描述 0"), "阈值内应全列 description");
-        assert!(s.contains("name: description"));
+        assert!(s.contains("skill-0: 描述 0"), "清单应恒带 description");
+        assert!(s.contains("  - skill-39: 描述 39"));
+        assert!(!s.contains("  - skill-0\n"), "不应退化为只列名字");
+        assert!(s.contains("40 个"), "应报总数");
+        assert!(s.contains("上面只是元数据"), "渐进披露引导应为全量语义");
         assert!(s.contains("spec-workflow [plan 模式]"), "内置分组始终全列");
-    }
-
-    #[test]
-    fn skill_section_compact_over_threshold() {
-        let external: Vec<(String, String)> =
-            (0..31).map(|i| (format!("skill-{i}"), format!("描述{}{i}", "很长的内容。".repeat(6)))).collect();
-        let s = skill_section_markdown(&external, true);
-        // 紧凑模式：只列名字，description 不进清单
-        assert!(s.contains("  - skill-0\n"), "紧凑模式应只列名字");
-        assert!(!s.contains("skill-0: 一段很长的描述"), "description 不应进清单");
-        assert!(s.contains("仅列名字"), "应说明紧凑模式语义");
-        assert!(s.contains("31 个"), "应报总数");
-        // 内置分组不受影响
-        assert!(s.contains("spec-workflow [plan 模式]"));
     }
 
     #[test]
@@ -1298,6 +1289,54 @@ mod tests {
         // 空白 name 视为缺失（对齐 stringifyRequiredMetadata）
         let md = "---\nname: \ndescription: d\n---\nbody\n";
         assert!(SkillUtil::create_from(md, None, "workspace").is_err());
+    }
+
+    #[test]
+    fn create_from_reads_disable_model_invocation() {
+        // 缺省可自发调用；显式标 true 则不可（CC 声明式调用控制）。
+        let md = |flag: &str| format!("---\nname: n\ndescription: d\n{flag}---\nbody\n");
+        let plain = SkillUtil::create_from(&md(""), None, "workspace").unwrap();
+        assert!(plain.model_invocable());
+        let disabled =
+            SkillUtil::create_from(&md("disable-model-invocation: true\n"), None, "workspace").unwrap();
+        assert!(!disabled.model_invocable());
+        // 大小写不敏感；其他取值不视为禁用
+        let upper =
+            SkillUtil::create_from(&md("disable-model-invocation: TRUE\n"), None, "workspace").unwrap();
+        assert!(!upper.model_invocable());
+        let other =
+            SkillUtil::create_from(&md("disable-model-invocation: yes\n"), None, "workspace").unwrap();
+        assert!(other.model_invocable(), "仅 true 禁用，其余取值不解释");
+    }
+
+    #[test]
+    fn collect_skill_summaries_skips_model_disabled() {
+        // 临时技能根：alpha 正常、beta 标 disable-model-invocation——后者不进 L1。
+        let root =
+            std::env::temp_dir().join(format!("agentscope-skill-test-{}", std::process::id()));
+        let skills = root.join(".claude").join("skills");
+        std::fs::create_dir_all(skills.join("alpha")).unwrap();
+        std::fs::create_dir_all(skills.join("beta")).unwrap();
+        std::fs::write(
+            skills.join("alpha").join("SKILL.md"),
+            "---\nname: alpha\ndescription: A skill.\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            skills.join("beta").join("SKILL.md"),
+            "---\nname: beta\ndescription: B skill.\ndisable-model-invocation: true\n---\nbody\n",
+        )
+        .unwrap();
+        let summaries = collect_skill_summaries(&root, None);
+        assert!(
+            summaries.iter().any(|(n, _)| n == "alpha"),
+            "普通 skill 应进 L1: {summaries:?}"
+        );
+        assert!(
+            !summaries.iter().any(|(n, _)| n == "beta"),
+            "禁自调的 skill 不应进 L1: {summaries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
