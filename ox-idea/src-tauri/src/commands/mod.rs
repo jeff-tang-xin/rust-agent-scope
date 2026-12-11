@@ -7,6 +7,7 @@
 //!   UI-allocated `RequestId` and are cancelled via `cancel_request`.
 
 pub mod agent;
+pub mod agent_infra;
 pub mod ai;
 pub mod analysis;
 pub mod android;
@@ -82,6 +83,16 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
         mcp::mcp_set_open_editors,
         mcp::mcp_set_focused_editor,
         mcp::mcp_report_problems,
+        agent_infra::agent_infra_skills,
+        agent_infra::agent_infra_delete_skill,
+        agent_infra::agent_infra_memory_list,
+        agent_infra::agent_infra_memory_read,
+        agent_infra::agent_infra_memory_write,
+        agent_infra::agent_infra_memory_delete,
+        agent_infra::agent_infra_blackboard,
+        agent_infra::agent_infra_blackboard_update,
+        agent_infra::agent_infra_blackboard_delete,
+        agent_infra::agent_infra_mcp_servers,
         android::android_devices,
         android::android_logcat,
         app::recent_projects,

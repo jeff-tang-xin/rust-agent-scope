@@ -51,6 +51,7 @@ import { activate as database } from "./database";
 import { activate as graphql } from "./graphql";
 import { activate as deployment, activateDeploymentWindow } from "./deployment";
 import { activate as agents, activateSettingsPages as agentsPages } from "./agents";
+import { activate as agentInfra, activateSettingsPages as agentInfraPages } from "./agent-infra";
 import { activate as vim, activateSettingsPages as vimPages } from "./vim";
 import { activate as ssh } from "./ssh";
 import { activate as remoteDev } from "./remote-dev";
@@ -100,6 +101,7 @@ const features: Array<[string, Activate]> = [
   ["graphql", graphql],
   ["deployment", deployment],
   ["agents", agents],
+  ["agent-infra", agentInfra],
   ["vim", vim],
   ["ssh", ssh],
   ["remote-dev", remoteDev],
@@ -168,6 +170,7 @@ export function activateSettingsWindowFeatures(parent: string): () => void {
     ["plugins", pluginsPages],
     ["tools", toolsPages],
     ["agents", agentsPages],
+    ["agent-infra", agentInfraPages],
     ["vim", vimPages],
     ["vcs", vcsPages],
     ["github", githubPages],

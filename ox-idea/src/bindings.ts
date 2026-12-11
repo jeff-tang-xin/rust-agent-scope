@@ -48,6 +48,16 @@ export const commands = {
 	selectedText: string,
 } | null, focused: boolean) => typedError<null, IdeError>(__TAURI_INVOKE("mcp_set_focused_editor", { editor, focused })),
 	mcpReportProblems: (reset: boolean, files: FileProblems[]) => typedError<null, IdeError>(__TAURI_INVOKE("mcp_report_problems", { reset, files })),
+	agentInfraSkills: () => typedError<SkillEntry[], IdeError>(__TAURI_INVOKE("agent_infra_skills")),
+	agentInfraDeleteSkill: (source: InfraSource, name: string) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_delete_skill", { source, name })),
+	agentInfraMemoryList: () => typedError<MemoryFile[], IdeError>(__TAURI_INVOKE("agent_infra_memory_list")),
+	agentInfraMemoryRead: (name: string) => typedError<string, IdeError>(__TAURI_INVOKE("agent_infra_memory_read", { name })),
+	agentInfraMemoryWrite: (name: string, content: string) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_memory_write", { name, content })),
+	agentInfraMemoryDelete: (name: string) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_memory_delete", { name })),
+	agentInfraBlackboard: () => typedError<BlackboardView, IdeError>(__TAURI_INVOKE("agent_infra_blackboard")),
+	agentInfraBlackboardUpdate: (id: number, content: string) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_blackboard_update", { id, content })),
+	agentInfraBlackboardDelete: (id: number) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_blackboard_delete", { id })),
+	agentInfraMcpServers: () => typedError<McpServerEntry[], IdeError>(__TAURI_INVOKE("agent_infra_mcp_servers")),
 	/**  Devices `adb` knows about, online ones first. */
 	androidDevices: () => typedError<AndroidDevice[], IdeError>(__TAURI_INVOKE("android_devices")),
 	/**
@@ -2085,6 +2095,20 @@ export type BeforeLaunchTask = {
 	 */
 	kind: string,
 	target?: string,
+};
+
+/**  blackboard.json 里的一条（字段名与落盘格式一致，本身就是单词无需 camelCase）。 */
+export type BlackboardEntry = {
+	id: number,
+	ts: number,
+	kind: string,
+	author: string,
+	content: string,
+};
+
+/**  前端拿到的 blackboard 视图（`next_id` 是内部记账，不外露）。 */
+export type BlackboardView = {
+	entries: BlackboardEntry[],
 };
 
 export type BlameLine = {
@@ -4999,6 +5023,9 @@ export type IndexedMarker = {
 	icon: string | null,
 };
 
+/**  条目来自用户级还是项目级目录。 */
+export type InfraSource = "user" | "project";
+
 /**  Injection data. */
 export type Injection = {
 	range: Range,
@@ -5946,6 +5973,18 @@ export type MavenSettings = {
 	activeProfiles?: string,
 };
 
+/**  一个已登记 MCP server 的目录视图（P1 引擎接线前的只读清单）。 */
+export type McpServerEntry = {
+	name: string,
+	source: InfraSource,
+	command: string | null,
+	args: string[],
+	url: string | null,
+	/**  env 只回传键名，不回传值（值可能是密钥）。 */
+	env: string[],
+	enabled: boolean,
+};
+
 /**  Tools › MCP Server: agents use the IDE's built-in tools. */
 export type McpServerSettings = {
 	/**  Serve the tools on 127.0.0.1 while the IDE runs. */
@@ -5981,6 +6020,14 @@ export type MemoryCategory =
 "app" | "languageServer" | 
 /**  Debug adapters, Run processes, terminal shells and other children. */
 "process";
+
+/**  一个记忆文件（`MEMORY.md` 或 `memory/<日期>.md`）。 */
+export type MemoryFile = {
+	/**  `MEMORY.md` 或 `memory/2026-01-01.md` 形式，前端按名读写。 */
+	name: string,
+	bytes: number,
+	modifiedMs: number | null,
+};
 
 /**  Localised labels and keymap accelerators, pushed by the frontend. */
 export type MenuConfig = {
@@ -8066,6 +8113,15 @@ export type SignatureHelp = {
 	signatures: Signature[],
 	activeSignature: number,
 	activeParameter: number,
+};
+
+/**  一个 skill 的 L1 可见元数据（frontmatter），够管理列表用，不返回正文。 */
+export type SkillEntry = {
+	name: string,
+	description: string,
+	source: InfraSource,
+	/**  `disable-model-invocation: true` 为 false——不进模型可见清单，但 `/` 与 load_skill 仍可用。 */
+	modelInvocable: boolean,
 };
 
 export type SkipReason = 
