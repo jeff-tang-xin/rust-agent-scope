@@ -1,0 +1,41 @@
+[package]
+name = "agentscope-mcp"
+version.workspace = true
+edition.workspace = true
+# rmcp 3.13 需要 Rust 1.88+（edition 2024），高于工作区基线；覆盖写法同 agentscope-browser 先例，
+# 其余成员仍按工作区 rust-version 构建。
+rust-version = "1.88"
+license.workspace = true
+description = "MCP (Model Context Protocol) client toolset for agentscope agents: ecosystem-compatible mcpServers catalog (user + project level), stdio/streamable-HTTP connections via the official rmcp SDK, per-tool factories with mcp__server__tool naming and trust-tiered read-only passthrough"
+
+[lints]
+workspace = true
+
+[dependencies]
+agentscope-core = { path = "../agentscope-core" }
+async-trait.workspace = true
+futures-util.workspace = true
+# rmcp 3.13：default features 含 server 全家桶，必须关闭；客户端组合 =
+# stdio 子进程 + streamable HTTP（reqwest 版）+ which 命令解析（Windows 下 npx → npx.cmd）。
+rmcp = { version = "3.13", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "which-command",
+] }
+# 与 rmcp 同版本直接依赖（类型统一），用于给 HTTP 传输注入自定义 headers（鉴权等）。
+# TLS 用 native-tls（Windows=schannel / macOS=Security.framework / Linux=openssl）：
+# rmcp+reqwest 0.13 的 rustls feature 默认 aws-lc-rs provider，aws-lc-sys 要 cmake+NASM
+# 编 C 代码，本机与 CI 均不可用，故弃用。
+reqwest = { version = "0.13.2", default-features = false, features = [
+    "json",
+    "stream",
+    "native-tls",
+] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

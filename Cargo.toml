@@ -11,6 +11,7 @@ members = [
     "crates/agentscope-harness",
     "crates/agentscope-browser",
     "crates/agentscope-db",
+    "crates/agentscope-mcp",
     "examples/quickstart",
 ]
 # ox-idea 是独立的 Cargo workspace（OpenIDEA fork 验证目录），不纳入本 workspace。

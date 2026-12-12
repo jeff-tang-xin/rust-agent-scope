@@ -58,6 +58,11 @@ export const commands = {
 	agentInfraBlackboardUpdate: (id: number, content: string) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_blackboard_update", { id, content })),
 	agentInfraBlackboardDelete: (id: number) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_blackboard_delete", { id })),
 	agentInfraMcpServers: () => typedError<McpServerEntry[], IdeError>(__TAURI_INVOKE("agent_infra_mcp_servers")),
+	agentInfraMcpToggle: (source: InfraSource, name: string, enabled: boolean) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_mcp_toggle", { source, name, enabled })),
+	agentInfraMcpRemove: (source: InfraSource, name: string) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_mcp_remove", { source, name })),
+	agentInfraMcpAdd: (source: InfraSource, name: string, config: string) => typedError<null, IdeError>(__TAURI_INVOKE("agent_infra_mcp_add", { source, name, config })),
+	/**  async：探测要临时连接 server（stdio 启动 / HTTP 握手），耗时上限 CONNECT_TIMEOUT。 */
+	agentInfraMcpTools: (source: InfraSource, name: string) => typedError<McpToolInfo[], IdeError>(__TAURI_INVOKE("agent_infra_mcp_tools", { source, name })),
 	/**  Devices `adb` knows about, online ones first. */
 	androidDevices: () => typedError<AndroidDevice[], IdeError>(__TAURI_INVOKE("android_devices")),
 	/**
@@ -5973,7 +5978,7 @@ export type MavenSettings = {
 	activeProfiles?: string,
 };
 
-/**  一个已登记 MCP server 的目录视图（P1 引擎接线前的只读清单）。 */
+/**  一个已登记 MCP server 的目录视图（两层清单合并展示）。 */
 export type McpServerEntry = {
 	name: string,
 	source: InfraSource,
@@ -5983,6 +5988,8 @@ export type McpServerEntry = {
 	/**  env 只回传键名，不回传值（值可能是密钥）。 */
 	env: string[],
 	enabled: boolean,
+	/**  是否信任 server 自述的 `readOnlyHint`（trusted: true 且工具自述只读才免确认）。 */
+	trusted: boolean,
 };
 
 /**  Tools › MCP Server: agents use the IDE's built-in tools. */
@@ -6005,6 +6012,13 @@ export type McpServerStatus = {
 	token: string | null,
 	/**  The stdio bridge: this executable and its arguments. */
 	stdioCommand: string[],
+};
+
+/**  一个 MCP 工具的展示信息（探测所得，不登记进目录）。 */
+export type McpToolInfo = {
+	name: string,
+	description: string,
+	readOnly: boolean,
 };
 
 export type McpUiRequest = { type: "confirm"; client: string; tool: string; subject: string; project: string; detail: string | null } | { type: "openFile"; path: IpcPath; line: number | null; column: number | null } | 

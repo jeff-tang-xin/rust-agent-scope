@@ -1,12 +1,6 @@
 /** Agent infrastructure (Settings › Tools › Agent Infrastructure): skills, memory files,
  *  the shared blackboard and the MCP server catalog (`agent_infra_*`). */
-import type {
-  BlackboardView,
-  InfraSource,
-  McpServerEntry,
-  MemoryFile,
-  SkillEntry,
-} from "@/bindings";
+import type { BlackboardView, InfraSource, McpServerEntry, McpToolInfo, MemoryFile, SkillEntry } from "@/bindings";
 import { call, commands } from "@/platform/ipc";
 
 export interface InfraBackend {
@@ -20,6 +14,11 @@ export interface InfraBackend {
   blackboardUpdate(id: number, content: string): Promise<void>;
   blackboardDelete(id: number): Promise<void>;
   mcpServers(): Promise<McpServerEntry[]>;
+  mcpToggle(source: InfraSource, name: string, enabled: boolean): Promise<void>;
+  mcpRemove(source: InfraSource, name: string): Promise<void>;
+  /** `configJson` is one server definition (or a whole `mcpServers` block is split by the UI). */
+  mcpAdd(source: InfraSource, name: string, configJson: string): Promise<void>;
+  mcpTools(source: InfraSource, name: string): Promise<McpToolInfo[]>;
 }
 
 export const tauriInfra: InfraBackend = {
@@ -43,4 +42,14 @@ export const tauriInfra: InfraBackend = {
     await call(commands.agentInfraBlackboardDelete(id));
   },
   mcpServers: () => call(commands.agentInfraMcpServers()),
+  mcpToggle: async (source, name, enabled) => {
+    await call(commands.agentInfraMcpToggle(source, name, enabled));
+  },
+  mcpRemove: async (source, name) => {
+    await call(commands.agentInfraMcpRemove(source, name));
+  },
+  mcpAdd: async (source, name, configJson) => {
+    await call(commands.agentInfraMcpAdd(source, name, configJson));
+  },
+  mcpTools: (source, name) => call(commands.agentInfraMcpTools(source, name)),
 };

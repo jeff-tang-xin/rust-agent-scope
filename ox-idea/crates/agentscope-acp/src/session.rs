@@ -142,9 +142,9 @@ impl AcpSessionHub {
             build_session_model(&self.profiles().map_err(RpcError::internal)?, None, &self.env)
                 .map_err(RpcError::internal)?;
         let session_id = uuid::Uuid::new_v4().to_string();
+        let mcp = connect_mcp(&cwd).await;
         let (agent, skill_commands, ide_snapshot) =
-            assemble_agent(&cwd, Arc::clone(&built.model), &self.env)
-                .map_err(RpcError::internal)?;
+            assemble_agent(&cwd, Arc::clone(&built.model), &self.env, mcp).map_err(RpcError::internal)?;
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         let session = Arc::new(AcpSession {
             agent,
@@ -212,9 +212,9 @@ impl AcpSessionHub {
         let (profile, built) =
             build_session_model(&self.profiles().map_err(RpcError::internal)?, None, &self.env)
                 .map_err(RpcError::internal)?;
+        let mcp = connect_mcp(&cwd).await;
         let (agent, skill_commands, ide_snapshot) =
-            assemble_agent(&cwd, Arc::clone(&built.model), &self.env)
-                .map_err(RpcError::internal)?;
+            assemble_agent(&cwd, Arc::clone(&built.model), &self.env, mcp).map_err(RpcError::internal)?;
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         let session = Arc::new(AcpSession {
             agent: Arc::clone(&agent),
@@ -296,16 +296,12 @@ impl AcpSessionHub {
                 // plan 态带过去：新 agent 的内存态是干净的（有持久层时下一轮重载），
                 // 这里显式进入一次，保证无持久层的进程内会话切模型后模式不掉。
                 let plan_before = session.agent.is_plan_mode_active(None, &session_id);
-                let (agent, skill_commands, ide_snapshot) = assemble_agent(
-                    session.cwd.to_str().unwrap_or_default(),
-                    Arc::clone(&built.model),
-                    &self.env,
-                )
-                .map_err(RpcError::internal)?;
-                if plan_before {
-                    agent
-                        .enter_plan_mode(None, &session_id)
+                let mcp = connect_mcp(session.cwd.to_str().unwrap_or_default()).await;
+                let (agent, skill_commands, ide_snapshot) =
+                    assemble_agent(session.cwd.to_str().unwrap_or_default(), Arc::clone(&built.model), &self.env, mcp)
                         .map_err(RpcError::internal)?;
+                if plan_before {
+                    agent.enter_plan_mode(None, &session_id).map_err(RpcError::internal)?;
                 }
                 let (cancel_tx, _cancel_rx) = watch::channel(false);
                 let rebuilt = Arc::new(AcpSession {
@@ -672,12 +668,24 @@ const PLAN_PROMPT: &str = r#"## 当前模式：Plan（用户已开启）
 - 文档流程（目录约定、spec/tasks 模板、bugs.json）加载 spec-workflow skill。
 "#;
 
+/// 连接两层 MCP 目录（用户级 + 项目级覆盖）：目录为空/全部禁用返回 None，
+/// 宿主据此跳过 MCP 装配；单 server 连接失败只记日志不阻断其它。
+/// 连接随装配走——切模型/恢复会话会重建 agent，届时按新配置重连。
+async fn connect_mcp(cwd: &str) -> Option<Arc<agentscope_mcp::McpManager>> {
+    if cwd.is_empty() {
+        return None;
+    }
+    agentscope_mcp::McpManager::build(agentscope_mcp::McpCatalog::load(Some(Path::new(cwd)))).await
+}
+
 /// 装配一个面向 ACP 会话的 agent：文件工具 + 本地 shell 锚定 cwd，
-/// 系统提示词声明工作目录与能力边界。
+/// 系统提示词声明工作目录与能力边界。`mcp` 先经 [`connect_mcp`] 建好
+/// （测试传 None 跳过 MCP 装配）。
 fn assemble_agent(
     cwd: &str,
     model: Arc<dyn Model>,
     env: &[(String, String)],
+    mcp: Option<Arc<agentscope_mcp::McpManager>>,
 ) -> Result<(Arc<HarnessAgent>, Vec<Value>, Option<crate::IdeSnapshot>), String> {
     // 本地磁盘文件系统层（Sandboxed：文件工具的绝对路径一律拒绝，锚定 cwd）。
     let sandboxed = |root: PathBuf| {
@@ -865,6 +873,13 @@ fn assemble_agent(
             None,
         )));
         toolkit.register(Arc::new(agentscope_db::DbDmlTool::new(catalog, None, None)));
+    }
+    if let Some(mcp) = &mcp {
+        // MCP 工具：`mcp__<server>__<tool>` 命名；信任分级决定只读标记
+        // （is_read_only → 权限白名单自动放行，其余走 HITL 确认）。
+        for tool in mcp.registration_tools() {
+            toolkit.register(tool);
+        }
     }
     let report_items = if has_blackboard {
         "做了什么、关键改动、如何验证、遗留风险、黑板更新"
@@ -2293,13 +2308,13 @@ mod tests {
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
 
         let model1 = MockModel::new(vec![]);
-        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1, &env).unwrap().0;
+        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1, None, &env).unwrap().0;
         assert!(!agent1.is_plan_mode_active(None, "s-plan"));
         agent1.enter_plan_mode(None, "s-plan").unwrap();
         assert!(agent1.is_plan_mode_active(None, "s-plan"));
 
         let model2 = MockModel::new(vec![]);
-        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2, &env).unwrap().0;
+        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2, None, &env).unwrap().0;
         assert!(
             agent2.is_plan_mode_active(None, "s-plan"),
             "plan 态应随 AgentState 持久化并在重建后恢复"
@@ -2332,12 +2347,12 @@ mod tests {
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
 
         let model1 = MockModel::new(vec![ChatResponse::from_text("第一轮回复")]);
-        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1.clone(), &env).unwrap().0;
+        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1.clone(), None, &env).unwrap().0;
         let (_n1, outcome1) = run_drive_turn(agent1, "第一轮提问", None, false, None).await;
         assert_eq!(outcome1, PromptOutcome::EndTurn);
 
         let model2 = MockModel::new(vec![ChatResponse::from_text("第二轮回复")]);
-        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2.clone(), &env).unwrap().0;
+        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2.clone(), None, &env).unwrap().0;
         let (_n2, outcome2) = run_drive_turn(agent2, "第二轮提问", None, false, None).await;
         assert_eq!(outcome2, PromptOutcome::EndTurn);
         let seen = model2.seen_texts(0);
@@ -2601,7 +2616,7 @@ mod tests {
             finish_reason: None,
         };
         let model = MockModel::new(vec![ChatResponse::from_text("完成"), tool_use]);
-        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), &env).unwrap().0;
+        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), None, &env).unwrap().0;
         let (notifications, outcome) =
             run_drive_turn(agent, "用 demo skill", None, false, None).await;
         assert_eq!(outcome, PromptOutcome::EndTurn);
@@ -2669,7 +2684,7 @@ mod tests {
         }));
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
         let model = MockModel::new(vec![ChatResponse::from_text("完成")]);
-        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), &env).unwrap().0;
+        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), None, &env).unwrap().0;
         let (_notifications, outcome) = run_drive_turn(agent, "你好", None, false, None).await;
         assert_eq!(outcome, PromptOutcome::EndTurn);
         let first = model.seen_texts(0).join("\n");

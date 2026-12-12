@@ -5,13 +5,7 @@
  * reserved for the user here.
  */
 import { useCallback, useEffect, useState } from "react";
-import type {
-  BlackboardEntry,
-  InfraSource,
-  McpServerEntry,
-  MemoryFile,
-  SkillEntry,
-} from "@/bindings";
+import type { BlackboardEntry, InfraSource, McpServerEntry, McpToolInfo, MemoryFile, SkillEntry } from "@/bindings";
 import { tx } from "@/platform/i18n";
 import { Badge, Button, Spinner, T } from "@/ui";
 import { confirm } from "@/workbench/messages";
@@ -163,7 +157,80 @@ function SkillsSection({ backend }: { backend: InfraBackend }) {
 
 function McpServersSection({ backend }: { backend: InfraBackend }) {
   const fetcher = useCallback(() => backend.mcpServers(), [backend]);
-  const { data: servers, error } = useSectionData(fetcher);
+  const { data: servers, error, reload } = useSectionData(fetcher);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newSource, setNewSource] = useState<InfraSource>("user");
+  const [newConfig, setNewConfig] = useState("");
+
+  const run = async (key: string, action: () => Promise<void>) => {
+    setBusy(key);
+    setActionError(null);
+    try {
+      await action();
+      reload();
+    } catch (e) {
+      setActionError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggle = (server: McpServerEntry) =>
+    run(`${server.source}:${server.name}`, () => backend.mcpToggle(server.source, server.name, !server.enabled));
+
+  const remove = async (server: McpServerEntry) => {
+    const place = SOURCE_LABEL[server.source].toLowerCase();
+    if (
+      !(await confirm({
+        title: tx`Delete MCP server ${server.name}`,
+        message: tx`Remove "${server.name}" from the ${place} mcp.json? The agent loses these tools; add it back to restore them.`,
+        ok: tx("Delete"),
+        icon: "warning",
+      }))
+    )
+      return;
+    await run(`${server.source}:${server.name}`, () => backend.mcpRemove(server.source, server.name));
+  };
+
+  /** Accepts a single server object (needs a name) or a whole Claude Desktop / Cursor `mcpServers` block. */
+  const add = async () => {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(newConfig) as Record<string, unknown>;
+    } catch {
+      setActionError("Config is not valid JSON.");
+      return;
+    }
+    const block =
+      parsed && typeof parsed === "object" && parsed.mcpServers && typeof parsed.mcpServers === "object"
+        ? (parsed.mcpServers as Record<string, unknown>)
+        : null;
+    const items: { name: string; config: unknown }[] = block
+      ? Object.entries(block).map(([name, config]) => ({ name, config }))
+      : [{ name: newName.trim(), config: parsed }];
+    if (items.some((item) => item.name === "")) {
+      setActionError("Give the server a name, or paste a whole mcpServers block.");
+      return;
+    }
+    setBusy("__add__");
+    setActionError(null);
+    try {
+      for (const item of items) {
+        await backend.mcpAdd(newSource, item.name, JSON.stringify(item.config));
+      }
+      setNewName("");
+      setNewConfig("");
+      setAdding(false);
+      reload();
+    } catch (e) {
+      setActionError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
 
   return (
     <div className={styles.section}>
@@ -172,19 +239,66 @@ function McpServersSection({ backend }: { backend: InfraBackend }) {
           <T>MCP servers</T>
           {servers && <span className={styles.count}>{servers.length}</span>}
         </h4>
+        <div className={styles.actions}>
+          <Button size="small" onClick={() => setAdding((v) => !v)}>
+            {adding ? tx("Cancel") : tx("Add server")}
+          </Button>
+        </div>
       </div>
       <p className={styles.notice}>
         <T>
-          External MCP servers extend what the agent can do. The engine that connects them is not wired yet; this lists
-          the servers already present in ~/.oxidea/mcp.json and .oxidea/mcp.json — start/stop and add/remove arrive
-          with it.
+          External MCP servers extend what the agent can do. Enabled servers are connected when a session starts (or on
+          a model switch) and their tools register as mcp__server__tool; running sessions keep their current tools.
+          Trusted servers that declare a tool read-only run it without confirmation. Edits go to ~/.oxidea/mcp.json
+          (User) or .oxidea/mcp.json (Project).
         </T>
       </p>
-      {error ? (
+      {error || actionError ? (
         <p className={styles.error} role="alert">
-          {error}
+          {error ?? actionError}
         </p>
-      ) : !servers ? (
+      ) : null}
+      {adding && (
+        <div className={styles.editor}>
+          <div className={styles.addLine}>
+            <select
+              className={styles.select}
+              value={newSource}
+              onChange={(e) => setNewSource(e.target.value as InfraSource)}
+              aria-label="Config source"
+            >
+              <option value="user">User (~/.oxidea/mcp.json)</option>
+              <option value="project">Project (.oxidea/mcp.json)</option>
+            </select>
+            <input
+              className={styles.input}
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="Server name (ignored for a pasted mcpServers block)"
+              aria-label="Server name"
+            />
+          </div>
+          <textarea
+            className={styles.textarea}
+            value={newConfig}
+            onChange={(e) => setNewConfig(e.target.value)}
+            rows={6}
+            placeholder='{"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]}'
+            aria-label="Server config (JSON)"
+          />
+          <div className={styles.editorActions}>
+            <Button
+              size="small"
+              variant="primary"
+              disabled={busy !== null || newConfig.trim() === ""}
+              onClick={() => void add()}
+            >
+              {busy === "__add__" ? tx("Adding…") : tx("Add")}
+            </Button>
+          </div>
+        </div>
+      )}
+      {!servers ? (
         <div className={styles.loading}>
           <Spinner size={14} />
           <T>Loading MCP servers…</T>
@@ -196,7 +310,14 @@ function McpServersSection({ backend }: { backend: InfraBackend }) {
       ) : (
         <ul className={styles.rows} aria-label="MCP servers">
           {servers.map((server) => (
-            <McpServerRow key={`${server.source}:${server.name}`} server={server} />
+            <McpServerRow
+              key={`${server.source}:${server.name}`}
+              server={server}
+              backend={backend}
+              busy={busy !== null}
+              onToggle={() => toggle(server)}
+              onRemove={() => void remove(server)}
+            />
           ))}
         </ul>
       )}
@@ -204,8 +325,40 @@ function McpServersSection({ backend }: { backend: InfraBackend }) {
   );
 }
 
-function McpServerRow({ server }: { server: McpServerEntry }) {
+function McpServerRow({
+  server,
+  backend,
+  busy,
+  onToggle,
+  onRemove,
+}: {
+  server: McpServerEntry;
+  backend: InfraBackend;
+  busy: boolean;
+  onToggle: () => void;
+  onRemove: () => void;
+}) {
   const line = server.command ? [server.command, ...server.args].join(" ") : server.url;
+  const [tools, setTools] = useState<McpToolInfo[] | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [toolError, setToolError] = useState<string | null>(null);
+
+  const toggleTools = async () => {
+    if (tools !== null) {
+      setTools(null);
+      return;
+    }
+    setProbing(true);
+    setToolError(null);
+    try {
+      setTools(await backend.mcpTools(server.source, server.name));
+    } catch (e) {
+      setToolError(errorText(e));
+    } finally {
+      setProbing(false);
+    }
+  };
+
   return (
     <li className={styles.row}>
       <div className={styles.rowTop}>
@@ -222,13 +375,60 @@ function McpServerRow({ server }: { server: McpServerEntry }) {
                 <T>Disabled</T>
               </Badge>
             )}
+            {server.trusted ? (
+              <Badge tone="success">
+                <T>Trusted</T>
+              </Badge>
+            ) : (
+              <Badge>
+                <T>Confirm per call</T>
+              </Badge>
+            )}
           </div>
           <p className={styles.meta}>
             {line && <code className={styles.command}>{line}</code>}
             {server.env.length > 0 && <span>{tx`env: ${server.env.join(", ")}`}</span>}
           </p>
         </div>
+        <div className={styles.actions}>
+          <Button size="small" disabled={busy} onClick={onToggle}>
+            {server.enabled ? tx("Disable") : tx("Enable")}
+          </Button>
+          <Button size="small" disabled={busy || probing} onClick={() => void toggleTools()}>
+            {probing ? tx("Probing…") : tools !== null ? tx("Hide tools") : tx("Tools")}
+          </Button>
+          <Button size="small" disabled={busy} onClick={onRemove}>
+            {tx("Delete")}
+          </Button>
+        </div>
       </div>
+      {toolError && (
+        <p className={styles.error} role="alert">
+          {toolError}
+        </p>
+      )}
+      {tools !== null &&
+        (tools.length === 0 ? (
+          <p className={styles.empty}>
+            <T>No tools exposed by this server.</T>
+          </p>
+        ) : (
+          <ul className={styles.rows} aria-label={`Tools of ${server.name}`}>
+            {tools.map((tool) => (
+              <li key={tool.name} className={styles.row}>
+                <div className={styles.titleLine}>
+                  <code className={styles.command}>{tool.name}</code>
+                  {tool.readOnly && (
+                    <Badge tone="success">
+                      <T>read-only</T>
+                    </Badge>
+                  )}
+                </div>
+                {tool.description && <p className={styles.description}>{tool.description}</p>}
+              </li>
+            ))}
+          </ul>
+        ))}
     </li>
   );
 }
@@ -328,9 +528,7 @@ function MemorySection({ backend }: { backend: InfraBackend }) {
                   <div className={styles.titleLine}>
                     <span className={styles.name}>{file.name}</span>
                     <span className={styles.metaText}>{sizeLabel(file.bytes)}</span>
-                    {file.modifiedMs != null && (
-                      <span className={styles.metaText}>{timeLabel(file.modifiedMs)}</span>
-                    )}
+                    {file.modifiedMs != null && <span className={styles.metaText}>{timeLabel(file.modifiedMs)}</span>}
                   </div>
                 </div>
                 <div className={styles.actions}>
