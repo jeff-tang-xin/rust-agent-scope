@@ -407,8 +407,9 @@ pub fn skill_section_markdown(
         .iter()
         .map(|(n, d)| format!("  - {n}: {d}\n"))
         .collect::<String>();
-    let list_note = format!("已安装的 skill（{} 个，name: description）：\n", external.len());
-    let disclosure = "- 渐进披露：上面只是元数据。当前任务与某 skill 的 description 匹配时，先 load_skill \
+    let list_note = format!("已安装的 skill（{} 个，name: description，按与当前项目技术栈的相关性降序）：\n", external.len());
+    let disclosure = "- 渐进披露：上面只是元数据，排前的更可能与当前任务相关——可直接加载最前的，\
+                      也可结合任务自选。当前任务与某 skill 的 description 匹配时，先 load_skill \
                       读全文再按其执行；正文指向附属文件（references/scripts 等）时用 load_skill 的 path 参数读。\n";
     // 安装/沉淀引导：仅在工具面提供 skill_manage/propose_skill 时渲染；否则给退路。
     let manage_section = if manage_available {
@@ -444,6 +445,9 @@ pub const SKILL_FILE: &str = "SKILL.md";
 /// frontmatter 标 `disable-model-invocation: true` 的也跳过：L1 是模型可见清单，该
 /// skill 仍在仓库里（`/` 显式调用与 load_skill 直读不受影响）——对齐 Claude Code 的
 /// 声明式调用控制。
+/// 返回顺序按项目技术栈相关性稳定降序（根清单与 package.json 依赖推信号，命中
+/// skill 的 name/description 加分）：零信号或零分时保持「项目级在前、目录序」原序。
+/// 只排序不过滤——L1 全量可见，模型自主选择的空间不缩。
 /// 宿主（acp/studio）各自调用后把结果交给 [`skill_section_markdown`] 渲染。
 pub fn collect_skill_summaries(cwd: &Path, home: Option<&Path>) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -475,7 +479,114 @@ pub fn collect_skill_summaries(cwd: &Path, home: Option<&Path>) -> Vec<(String, 
             }
         }
     }
+    // 按项目技术栈相关性稳定降序：命中的靠前，零分保持原顺序。只排序不过滤——
+    // L1 全量可见，agent 自主选择的空间不缩。
+    let signals = project_stack_signals(cwd);
+    if !signals.is_empty() {
+        out.sort_by_cached_key(|(name, desc)| {
+            let text = format!("{name} {}", desc).to_lowercase();
+            std::cmp::Reverse(stack_score(&text, &signals))
+        });
+    }
     out
+}
+
+/// 项目根可见的技术栈信号：根清单 + package.json 依赖名 + CI 配置存在性。只做
+/// 存在性检查，全部失败即空信号——排序是锦上添花，不能拖慢会话启动。
+fn project_stack_signals(cwd: &Path) -> Vec<String> {
+    let mut signals: Vec<String> = Vec::new();
+    let mut push = |s: &str| {
+        if !signals.iter().any(|x| x == s) {
+            signals.push(s.to_string());
+        }
+    };
+    if cwd.join("Cargo.toml").is_file() {
+        push("rust");
+    }
+    if cwd.join("go.mod").is_file() {
+        push("go");
+    }
+    if cwd.join("pom.xml").is_file()
+        || cwd.join("build.gradle").is_file()
+        || cwd.join("build.gradle.kts").is_file()
+    {
+        push("java");
+    }
+    if cwd.join("requirements.txt").is_file() || cwd.join("pyproject.toml").is_file() {
+        push("python");
+    }
+    if cwd.join(".github").join("workflows").is_dir() || cwd.join("Dockerfile").is_file() {
+        push("ci-cd");
+    }
+    // package.json：根 + 一层子目录（monorepo 布局），清单只读前 64KB。
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    if cwd.join("package.json").is_file() {
+        manifests.push(cwd.join("package.json"));
+    }
+    if let Ok(entries) = std::fs::read_dir(cwd) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().is_dir() || name.starts_with('.') || name == "node_modules" || name == "target"
+            {
+                continue;
+            }
+            if entry.path().join("package.json").is_file() {
+                manifests.push(entry.path().join("package.json"));
+            }
+            if manifests.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if !manifests.is_empty() {
+        push("node");
+    }
+    for manifest in manifests {
+        let Ok(text) = std::fs::read_to_string(manifest) else { continue };
+        let text = text.chars().take(64 * 1024).collect::<String>().to_lowercase();
+        for dep in [
+            "vue", "react", "next", "nuxt", "pinia", "axios", "vite", "vitest", "element-plus",
+            "antd", "husky",
+        ] {
+            if text.contains(dep) {
+                push(dep);
+            }
+        }
+    }
+    signals
+}
+
+/// 技术栈信号 → skill 关键词的保守映射：信号需项目证据，skill 的 name/description
+/// 小写命中即加分。错配代价仅是排序靠前，不做任何过滤。
+fn stack_score(lower: &str, signals: &[String]) -> i32 {
+    let mut score = 0;
+    for signal in signals {
+        let keywords: &[&str] = match signal.as_str() {
+            "rust" => &["rust"],
+            "go" => &["golang"],
+            "java" => &["java", "spring", "kotlin", "maven", "gradle"],
+            "python" => &["python", "django", "fastapi"],
+            "node" => &[
+                "typescript", "javascript", "npm", "pnpm", "yarn", "eslint", "prettier",
+                "pre-commit", "lint-staged", "前端",
+            ],
+            "vue" => &["vue", "composition api"],
+            "react" => &["react"],
+            "next" => &["next.js", "nextjs"],
+            "nuxt" => &["nuxt"],
+            "pinia" => &["pinia"],
+            "axios" => &["axios"],
+            "vite" => &["vite"],
+            "vitest" => &["vitest"],
+            "element-plus" => &["element"],
+            "antd" => &["ant design", "antdesign", "antd"],
+            "husky" => &["husky", "pre-commit", "lint-staged"],
+            "ci-cd" => &["ci/cd", "docker", "github actions", "devops", "部署", "流水线"],
+            _ => &[],
+        };
+        score += keywords.iter().copied().filter(|kw| lower.contains(*kw)).count() as i32;
+    }
+    score
 }
 /// 归档目录前缀（非破坏删除的目标）。
 const ARCHIVE_PREFIX: &str = ".archive";
@@ -1244,6 +1355,8 @@ mod tests {
         assert!(s.contains("  - skill-39: 描述 39"));
         assert!(!s.contains("  - skill-0\n"), "不应退化为只列名字");
         assert!(s.contains("40 个"), "应报总数");
+        assert!(s.contains("按与当前项目技术栈的相关性降序"), "应说明排序依据（collect_skill_summaries 已按 relevance 排序）");
+        assert!(s.contains("排前的更可能与当前任务相关"), "应说明如何利用排序信息");
         assert!(s.contains("上面只是元数据"), "渐进披露引导应为全量语义");
         assert!(s.contains("spec-workflow [plan 模式]"), "内置分组始终全列");
     }
@@ -1307,6 +1420,39 @@ mod tests {
         let other =
             SkillUtil::create_from(&md("disable-model-invocation: yes\n"), None, "workspace").unwrap();
         assert!(other.model_invocable(), "仅 true 禁用，其余取值不解释");
+    }
+
+    #[test]
+    fn collect_skill_summaries_ranks_project_stack_first() {
+        // 技术栈命中排前（稳定排序：零分保持目录序），清单仍全量——只排序不过滤。
+        let root =
+            std::env::temp_dir().join(format!("agentscope-skill-rank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let skills = root.join(".claude").join("skills");
+        std::fs::create_dir_all(skills.join("aa-generic")).unwrap();
+        std::fs::create_dir_all(skills.join("zz-vue")).unwrap();
+        std::fs::write(
+            skills.join("aa-generic").join("SKILL.md"),
+            "---\nname: aa-generic\ndescription: Generic workflow.\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            skills.join("zz-vue").join("SKILL.md"),
+            "---\nname: zz-vue\ndescription: Vue 3 component guide.\n---\nbody\n",
+        )
+        .unwrap();
+        // 无技术栈信号：保持目录序（aa 在 zz 前）。
+        let summaries = collect_skill_summaries(&root, None);
+        let names = || summaries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(), ["aa-generic", "zz-vue"]);
+        // monorepo 布局：一层子目录的 package.json 带 vue 依赖——zz-vue 命中排前。
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web").join("package.json"), r#"{"dependencies":{"vue":"^3.4.0"}}"#)
+            .unwrap();
+        let summaries = collect_skill_summaries(&root, None);
+        assert_eq!(summaries.len(), 2, "只排序不过滤");
+        assert_eq!(summaries[0].0, "zz-vue");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
