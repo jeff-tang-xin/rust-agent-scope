@@ -11,9 +11,14 @@ pub struct Requests(Mutex<State>);
 struct State {
     ready: HashSet<String>,
     pending: HashMap<u32, Pending>,
+    /// Tools the user approved with "always allow", per window. Entries live
+    /// only as long as the window: `forget_window` clears them.
+    allowed: HashMap<String, HashSet<String>>,
 }
 struct Pending {
     window: String,
+    /// The confirming tool name; only `McpUiRequest::Confirm` can be remembered.
+    tool: Option<String>,
     answer: oneshot::Sender<Result<bool, String>>,
 }
 impl Requests {
@@ -28,25 +33,43 @@ impl Requests {
         let mut state = self.0.lock();
         state.ready.remove(window);
         state.pending.retain(|_, p| p.window != window);
+        state.allowed.remove(window);
     }
-    pub fn answer(&self, window: &str, id: u32, allow: bool, error: Option<String>) -> IdeResult<()> {
+    /// `remember` records the tool as always-allowed for this window (only when
+    /// the answer is a plain approval of a `Confirm` request); later `ask` calls
+    /// for that tool then skip the dialog entirely.
+    pub fn answer(&self, window: &str, id: u32, allow: bool, error: Option<String>, remember: bool) -> IdeResult<()> {
         let mut state = self.0.lock();
         if !state.pending.get(&id).is_some_and(|p| p.window == window) {
             return Err(IdeError::invalid("MCP request expired or belongs to another window"));
         }
         let pending = state.pending.remove(&id).unwrap();
+        if remember && allow && error.is_none() {
+            if let Some(tool) = pending.tool {
+                state.allowed.entry(window.into()).or_default().insert(tool);
+            }
+        }
         let _ = pending.answer.send(error.map_or(Ok(allow), Err));
         Ok(())
     }
     pub(super) async fn ask(&self, call: &Call, request: McpUiRequest) -> IdeResult<()> {
         let id = super::tool::request_id().0;
         let (tx, rx) = oneshot::channel();
+        let tool = match &request {
+            McpUiRequest::Confirm { tool, .. } => Some(tool.clone()),
+            _ => None,
+        };
         {
             let mut state = self.0.lock();
+            if let Some(tool) = &tool {
+                if state.allowed.get(call.window()).is_some_and(|allowed| allowed.contains(tool)) {
+                    return Ok(());
+                }
+            }
             if !state.ready.contains(call.window()) {
                 return Err(IdeError::unavailable("MCP request denied: no project window is available"));
             }
-            state.pending.insert(id, Pending { window: call.window.clone(), answer: tx });
+            state.pending.insert(id, Pending { window: call.window.clone(), tool, answer: tx });
         }
         struct Close<'a>(&'a Requests, &'a Call, u32);
         impl Drop for Close<'_> {

@@ -148,6 +148,7 @@ pub fn mcp_respond(
     id: u32,
     allow: bool,
     error: Option<String>,
+    remember: bool,
 ) -> IdeResult<()> {
-    state.host.mcp_requests.answer(window.label(), id, allow, error)
+    state.host.mcp_requests.answer(window.label(), id, allow, error, remember)
 }

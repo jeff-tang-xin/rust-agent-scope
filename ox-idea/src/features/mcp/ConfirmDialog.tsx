@@ -19,6 +19,12 @@ export function McpConfirmHost() {
       footerStart={waiting > 0 ? <span>{t`${waiting} more waiting`}</span> : undefined}
       buttons={[
         { label: "Allow", role: "extra", onClick: () => answerConfirm(request, true) },
+        {
+          label: "Always allow",
+          role: "extra",
+          title: t`Allow ${request.tool} without asking until this window closes`,
+          onClick: () => answerConfirm(request, true, { remember: true }),
+        },
         { label: "Deny", role: "default", autoFocus: true, onClick: deny },
       ]}
     >

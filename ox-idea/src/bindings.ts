@@ -38,7 +38,7 @@ export const commands = {
 	browserPanelInsertText: (text: string) => typedError<null, IdeError>(__TAURI_INVOKE("browser_panel_insert_text", { text })),
 	appInfo: () => __TAURI_INVOKE<AppInfo>("app_info"),
 	mcpUiReady: (ready: boolean) => typedError<null, IdeError>(__TAURI_INVOKE("mcp_ui_ready", { ready })),
-	mcpRespond: (id: number, allow: boolean, error: string | null) => typedError<null, IdeError>(__TAURI_INVOKE("mcp_respond", { id, allow, error })),
+	mcpRespond: (id: number, allow: boolean, error: string | null, remember: boolean) => typedError<null, IdeError>(__TAURI_INVOKE("mcp_respond", { id, allow, error, remember })),
 	mcpServerStatus: () => typedError<McpServerStatus, IdeError>(__TAURI_INVOKE("mcp_server_status")),
 	mcpSetOpenEditors: (paths: IpcPath[]) => typedError<null, IdeError>(__TAURI_INVOKE("mcp_set_open_editors", { paths })),
 	mcpSetFocusedEditor: (editor: {

@@ -6,19 +6,20 @@ import { editorService } from "@/workbench/contributions";
 
 type Confirm = Extract<McpUiRequest, { type: "confirm" }> & { id: number; error?: string };
 export const useMcpConfirms = create<{ queue: Confirm[] }>(() => ({ queue: [] }));
-export type Respond = (id: number, allow: boolean, error?: string) => Promise<void>;
-const respond: Respond = async (id, allow, error) => {
-  await call(commands.mcpRespond(id, allow, error ?? null));
+export type Respond = (id: number, allow: boolean, error?: string, remember?: boolean) => Promise<void>;
+const respond: Respond = async (id, allow, error, remember) => {
+  await call(commands.mcpRespond(id, allow, error ?? null, remember ?? false));
 };
 const sending = new Set<number>();
 export function dropConfirm(id: number) {
   sending.delete(id);
   useMcpConfirms.setState((s) => ({ queue: s.queue.filter((c) => c.id !== id) }));
 }
-export function answerConfirm(c: Confirm, allow: boolean, send: Respond = respond) {
+export function answerConfirm(c: Confirm, allow: boolean, opts: { send?: Respond; remember?: boolean } = {}) {
+  const send = opts.send ?? respond;
   dropConfirm(c.id);
   sending.add(c.id);
-  void send(c.id, allow).then(
+  void send(c.id, allow, undefined, opts.remember).then(
     () => sending.delete(c.id),
     (error: unknown) => {
       if (!sending.delete(c.id)) return;
