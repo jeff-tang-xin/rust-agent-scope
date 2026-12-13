@@ -593,7 +593,7 @@ cargo test -p agentscope-acp -p ide-host
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-重点看四个测试：`oxidea_skill::tests::scenario_skills_parse_and_are_indexed`、`session::tests::oxidea_usage_is_core_manual_not_catalog_skill`、`ide_host::mcp::tests::oxidea_usage_skill_covers_all_builtin_tools`、`ide_host::ox_tools::tests::project_brief_groups_configs_and_lists_tests`。运行中的 IDE 要重新构建后才会用上新结构。
+重点看四个测试：`oxidea_skill::tests::scenario_skills_parse_and_are_indexed`、`session::tests::oxidea_usage_is_core_manual_not_catalog_skill`、`ide_host::mcp::tests::oxidea_usage_skill_covers_side_effect_tools_and_only_mentions_real_names`、`ide_host::ox_tools::tests::project_brief_groups_configs_and_lists_tests`。运行中的 IDE 要重新构建后才会用上新结构。
 
 ### 2026-12-09 第三档：基础提示词重写 + Plan 拆分 + 记忆反思提示词（用户已批）
 
