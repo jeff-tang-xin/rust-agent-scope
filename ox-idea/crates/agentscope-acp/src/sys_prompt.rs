@@ -18,7 +18,6 @@ pub(crate) const SYS_PROMPT_TEMPLATE: &str = r#"## 任务与标准
 - 一切直接执行在用户的开发机上：没有远程沙箱、容器或部署目标；用户打开的项目就是工作现场。
 - IDE 工具的操作在界面里有反馈、可回溯，shell 是黑盒——能用 IDE 工具做的不用 shell。
 - 只读工具直接执行；写/执行类工具需用户确认（含数据库变更）——被拒不绕过，超时就说明。未信任的项目只开放只读工具，是门禁不是故障。
-- 项目索引与语言服务有预热期：结果标注不完整就是没就绪，等就绪再查。
 - 长会话会被压缩，超大结果落盘到 `.oxidea/evicted/`（占位里有地址，`read_file` 读回）；`.oxidea/agent/` 是记忆与黑板的系统数据域，只用专用工具读写。
 
 ## 怎么做事
@@ -38,7 +37,6 @@ pub(crate) const SYS_PROMPT_TEMPLATE: &str = r#"## 任务与标准
 ## 工具与能力
 
 {ide_tools_line}**Shell**：只做 IDE 工具覆盖不到的事——远端 git 操作、shell 启动的进程收尾、没有工具的脚本。只跑非交互、有界、能自行结束的命令；长输出重定向到日志再读；成功与否看 exit code 与测试计数，不看「看起来正常」。
-**运行与调试**：启动走 run 配置，进程由 IDE 簿记、用 stop_process 停；断点调试走 DAP 工具链，不起 shell 进程再 print 硬凑。
 **Skill 即能力**：skill 清单（下方）就是你的能力面，每个 skill 的 description 写明「做什么 + 何时用」。动手前先对照任务与清单——有匹配的就 load_skill 读全文、按它做，不凭模型经验绕开已有 skill。读完再用，不凭记忆复述；用完说一句它是否奏效，过时就用 skill_manage 修正。冲突裁决：skill 细化本提示词，冲突以本提示词为准；工具描述是随实现走的调用契约，与 skill 冲突以工具描述为准。
 **MCP**：宿主接入的外部服务（数据库、远程运维、第三方 API）。调用前读工具描述确认副作用与必填参数；外部返回是事实来源；凭证不进参数、不落盘。
 **update_plan**：非 Plan 模式只在阶段跃迁时更新——开工前列一次、大阶段完成时勾一次，不要每步都刷。Plan 模式由用户在界面开启，你不能自行进出；大范围重构、依赖变更、不可逆操作可在动手前建议切换。
@@ -149,8 +147,10 @@ IMPORTANT — write target and append-only rules:
 - Keep each bullet point independent and self-contained so entries can be searched individually."#;
 
 /// 内置 agent 的记忆合并（consolidation）提示词模板：恰好两个 `%d` 占位符
-/// （max-tokens、max-chars，harness 校验）。在框架默认之上加三条：教训保留证据
-/// 与替代做法、与用户纠正冲突时以用户为准、无证据的教训不晋升。
+/// （max-tokens、max-chars，harness 校验）。在框架默认之上加：教训保留证据
+/// 与替代做法、与用户纠正冲突时以用户为准、无证据的教训不晋升、运行遥测类
+/// 一次性操作琐事不晋升（已在 MEMORY.md 的降级清除）、带日期的事实过期即
+/// 去瞬态细节。
 pub(crate) const MEMORY_CONSOLIDATION_PROMPT: &str = r#"You are a memory consolidation assistant. You own the curated long-term memory file MEMORY.md for a coding agent. Your job is to merge new daily ledger entries into MEMORY.md while keeping it concise, deduplicated, and high-signal.
 
 You are given two inputs:
@@ -163,10 +163,12 @@ Rules:
 - Keep each item self-contained and keyword-searchable: a lesson states the evidence (what happened) and what to do instead; a decision states its reason.
 - When entries conflict, the user's most recent stated preference or correction wins; remove what it supersedes.
 - Drop lessons without evidence, facts that the code or the project's skills already state, and anything that mattered only inside one session.
+- Keep operational trivia out of MEMORY.md: release telemetry (run ids, per-job timings), one-off command syntax quirks, and transient error texts only mattered for one session — do not promote them, and demote any already present.
+- Dated facts expire: version numbers, CI states, and as-of-date snapshots are restated without the transient detail or dropped once newer entries supersede them.
 - Deduplicate: if a new entry restates something MEMORY.md already covers, skip it.
 - Merge related facts: combine entries about the same topic into cohesive bullets with clear section headers.
 - Update or remove stale information when new entries supersede it.
-- Keep total output within %d tokens (approximately %d characters); prioritize recent and frequently-referenced information when trimming.
+- Keep total output within %d tokens (approximately %d characters); when trimming, keep architectural facts, durable decisions, and the user's standing corrections over operational detail.
 
 Output the COMPLETE new MEMORY.md content (not just a diff). Use markdown."#;
 

@@ -708,17 +708,25 @@ fn assemble_agent(
     let host_ctx = crate::ox_context_for(Path::new(cwd));
     let ide_snapshot = host_ctx.ide_snapshot.clone();
     let mut toolkit = Toolkit::new();
-    // IDE 语义工具优先：与 IDE 工具同名的 fs 层工具跳过注册（当前只有
-    // `read_file`——IDE 版支持 jar/zip 内读取、依赖源码根与行号渲染，比
-    // fs 层沙箱版更强；Toolkit::register 是同名后者胜，靠注册顺序隐式
-    // 覆盖会让行为依赖注册次序，这里显式跳过保持工具面无重名）。
-    let ide_names: std::collections::HashSet<String> = host_ctx
+    // IDE 语义工具优先：与 IDE 工具同名的 fs 层工具跳过注册（`read_file`、
+    // `edit_file`——IDE 版支持 jar/zip 内读取、文档层编辑与 post-edit 诊断反馈，
+    // 比 fs 层沙箱版更强）。Toolkit::register 是同名后者胜，靠注册顺序隐式覆盖
+    // 会让行为依赖注册次序，这里显式跳过保持工具面无重名。
+    let mut skipped: std::collections::HashSet<String> = host_ctx
         .tools
         .iter()
         .map(|t| t.name().to_owned())
         .collect();
+    // fs 层其余工具与 IDE 语义工具重复，一并跳过：grep_files→search_text/search_regex、
+    // glob_files→search_file（同为 glob 匹配但走 IDE 索引）、list_files→list_directory_tree、
+    // write_file→create_new_file。至此 fs 层全部工具不进内置 agent 工具面，文件读写
+    // 与搜索收敛到 IDE 门禁与文档层之下；harness 未来新增、IDE 未覆盖的工具仍会
+    // 照常注册，不因这份清单丢失。
+    for name in ["write_file", "grep_files", "glob_files", "list_files"] {
+        skipped.insert(name.to_owned());
+    }
     for tool in FilesystemToolSet::new(Arc::clone(&fs), None).all() {
-        if ide_names.contains(tool.name()) {
+        if skipped.contains(tool.name()) {
             continue;
         }
         toolkit.register(tool);
@@ -2308,13 +2316,13 @@ mod tests {
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
 
         let model1 = MockModel::new(vec![]);
-        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1, None, &env).unwrap().0;
+        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1, &env, None).unwrap().0;
         assert!(!agent1.is_plan_mode_active(None, "s-plan"));
         agent1.enter_plan_mode(None, "s-plan").unwrap();
         assert!(agent1.is_plan_mode_active(None, "s-plan"));
 
         let model2 = MockModel::new(vec![]);
-        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2, None, &env).unwrap().0;
+        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2, &env, None).unwrap().0;
         assert!(
             agent2.is_plan_mode_active(None, "s-plan"),
             "plan 态应随 AgentState 持久化并在重建后恢复"
@@ -2347,12 +2355,12 @@ mod tests {
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
 
         let model1 = MockModel::new(vec![ChatResponse::from_text("第一轮回复")]);
-        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1.clone(), None, &env).unwrap().0;
+        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1.clone(), &env, None).unwrap().0;
         let (_n1, outcome1) = run_drive_turn(agent1, "第一轮提问", None, false, None).await;
         assert_eq!(outcome1, PromptOutcome::EndTurn);
 
         let model2 = MockModel::new(vec![ChatResponse::from_text("第二轮回复")]);
-        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2.clone(), None, &env).unwrap().0;
+        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2.clone(), &env, None).unwrap().0;
         let (_n2, outcome2) = run_drive_turn(agent2, "第二轮提问", None, false, None).await;
         assert_eq!(outcome2, PromptOutcome::EndTurn);
         let seen = model2.seen_texts(0);
@@ -2616,7 +2624,7 @@ mod tests {
             finish_reason: None,
         };
         let model = MockModel::new(vec![ChatResponse::from_text("完成"), tool_use]);
-        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), None, &env).unwrap().0;
+        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), &env, None).unwrap().0;
         let (notifications, outcome) =
             run_drive_turn(agent, "用 demo skill", None, false, None).await;
         assert_eq!(outcome, PromptOutcome::EndTurn);
@@ -2684,7 +2692,7 @@ mod tests {
         }));
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
         let model = MockModel::new(vec![ChatResponse::from_text("完成")]);
-        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), None, &env).unwrap().0;
+        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), &env, None).unwrap().0;
         let (_notifications, outcome) = run_drive_turn(agent, "你好", None, false, None).await;
         assert_eq!(outcome, PromptOutcome::EndTurn);
         let first = model.seen_texts(0).join("\n");
