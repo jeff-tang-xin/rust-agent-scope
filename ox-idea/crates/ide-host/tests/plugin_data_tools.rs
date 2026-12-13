@@ -175,8 +175,8 @@ async fn mcp_listing_dispatch_confirmation_and_lifecycle_use_plugin_authority() 
     })
     .await
     .unwrap();
-    assert!(f.host.mcp_requests.answer("second", request, true, None).is_err());
-    f.host.mcp_requests.answer("main", request, false, None).unwrap();
+    assert!(f.host.mcp_requests.answer("second", request, true, None, false).is_err());
+    f.host.mcp_requests.answer("main", request, false, None, false).unwrap();
     assert!(call.await.unwrap().is_err());
     f.plugins.set_enabled(ID, false).unwrap();
     assert!(!registry.tools(&f.root).unwrap().iter().any(|t| t.name == name));

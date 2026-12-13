@@ -3,7 +3,8 @@
 //! Agent 侧的调试闭环（方案 docs/agent-ide-awareness-plan.md 改动 6）：`ide-dap`
 //! 是完整 DAP 客户端、`ops::debug` 已含全部环境准备（debugpy 解释器、delve/kotlin/
 //! rdbg SDK、coalescing sink），这里只做 MCP 工具化映射。DAP 事件仍推给前端 UI
-//! （同一会话双消费）；agent 用 `get_debug_state` 拉模式轮询，不接事件订阅。
+//! （同一会话双消费）；agent 用 `wait_for_stop` 阻塞等待（服务端轮询）或
+//! `get_debug_state` 拉模式快照，不接事件订阅。
 //!
 //! 行号约定：工具参数与返回一律 1-based（对 agent 与编辑器一致），转 DAP 的
 //! 0-based 只发生在本文件边界。
@@ -21,6 +22,7 @@ pub fn tools() -> Vec<Tool> {
         remove_breakpoint(),
         debug_control(),
         get_debug_state(),
+        wait_for_stop(),
         evaluate_expression(),
         stop_debug_session(),
     ]
@@ -135,8 +137,8 @@ and what to debug: `program` plus optional `args`/`cwd`/`env`, or adapter-specif
 `extraJson` (a JSON object as text, e.g. `{\"cargo\": {\"args\": [\"build\"]}}` builds with cargo \
 and launches the produced executable, `{\"debugServer\": 5005}` attaches to an adapter already \
 listening on that port, `{\"vmArgs\": \"...\"}` for java-debug).\n\n\
-Typical flow: set_breakpoint first (or after starting), start_debug_session, then poll \
-get_debug_state until a thread is stopped at a breakpoint, inspect variables, \
+Typical flow: set_breakpoint first (or after starting), start_debug_session, then \
+wait_for_stop to block until a breakpoint hits, inspect variables, \
 evaluate_expression, debug_control to step, stop_debug_session when done.\n\n\
 `request` is `launch` (default) or `attach` (attach to an already-running process; for Java \
 remote attach use adapter `java-debug` with `extraJson` `{\"debugServer\": \"host:port\"}`).",
@@ -304,8 +306,8 @@ fn debug_control() -> Tool {
 (run until the next breakpoint), `step_over`, `step_into`, `step_out`, or `pause` \
 (suspend a running program). The user is asked for confirmation first.\n\n\
 `threadId` defaults to the session's first thread — fine for single-threaded programs; \
-for a specific thread take it from get_debug_state. After the action returns, poll \
-get_debug_state to see where the program stopped next.",
+for a specific thread take it from get_debug_state. After the action returns, call \
+wait_for_stop to block until the program stops again (or poll get_debug_state).",
         |call| async move {
             let action = call.str("action")?;
             if !matches!(action.as_str(), "continue" | "step_over" | "step_into" | "step_out" | "pause") {
@@ -340,7 +342,7 @@ get_debug_state to see where the program stopped next.",
                 "action": action,
                 "sessionId": session.0,
                 "threadId": thread_id,
-                "hint": "Poll get_debug_state to see where the program is now.",
+                "hint": "Call wait_for_stop to block until it stops again, or poll get_debug_state.",
             }))
         },
     )
@@ -453,13 +455,125 @@ debug_control action; DAP events keep flowing to the UI regardless.",
     .param(Param::optional("maxVariables", ParamType::Integer, "Max variables per scope (1-200, default 20)"))
 }
 
+/// Outcome of a server-side wait on a debug session.
+enum StopWait {
+    /// A thread stopped; carries the thread id and its top stack frame.
+    Stopped { thread_id: i64, frame: StackFrame, waited_ms: u64 },
+    /// The session vanished while waiting (program exited or was detached).
+    Ended,
+    /// The budget elapsed without a stop.
+    Timeout,
+}
+
+/// Blocks server-side until a thread stops, the session ends, or the timeout
+/// elapses — same polling primitives as `get_debug_state`; the DAP event bus
+/// stays UI-only. Cadence: 200ms. Transient adapter errors (launch/attach
+/// transitions) are not stop signals and keep the wait going.
+async fn wait_stopped(
+    host: &crate::Host,
+    window: &str,
+    session: DebugSessionId,
+    timeout: std::time::Duration,
+) -> StopWait {
+    let started = std::time::Instant::now();
+    let poll = std::time::Duration::from_millis(200);
+    loop {
+        // A session no longer registered means the program exited or was
+        // detached: end early instead of burning the whole budget. A failing
+        // lookup keeps waiting (surfaced as a timeout, never a false stop).
+        let still_live = crate::ops::debug::debug_sessions(host, window)
+            .map(|sessions| sessions.iter().any(|s| s.id == session))
+            .unwrap_or(true);
+        if !still_live {
+            return StopWait::Ended;
+        }
+        let mut stopped = None;
+        let threads = crate::ops::debug::debug_threads(host, window, session).await;
+        if let Ok(threads) = threads {
+            for t in &threads {
+                let frames = thread_frames(host, window, session, t.id).await;
+                if let Some(frame) = frames.first() {
+                    stopped = Some((t.id, frame.clone()));
+                    break;
+                }
+            }
+        }
+        if let Some((thread_id, frame)) = stopped {
+            return StopWait::Stopped { thread_id, frame, waited_ms: started.elapsed().as_millis() as u64 };
+        }
+        if started.elapsed() >= timeout {
+            return StopWait::Timeout;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// Blocks until a thread stops (breakpoint hit, step done, or pause) so agents
+/// do not have to poll `get_debug_state` in a loop. Read-only: it observes and
+/// waits but never resumes or mutates the session.
+fn wait_for_stop() -> Tool {
+    Tool::new(
+        "wait_for_stop",
+        "Blocks until a thread of the debug session stops (breakpoint hit, step completed, \
+or pause), then reports where it stopped — replaces polling get_debug_state in a loop. \
+Returns immediately when the session is already stopped; reports `ended: true` when the \
+program exits or detaches while waiting; reports `stopped: false` with a note when the \
+timeout elapses without a hit. Read-only. Follow up with get_debug_state for scopes and \
+variables, or evaluate_expression on the reported frame.",
+        |call| async move {
+            let session = resolve_session(&call, positive_or_invalid("sessionId", call.opt_i64("sessionId")?)?)?;
+            let timeout_secs = call.opt_i64("timeoutSeconds")?.unwrap_or(30).clamp(1, 300) as u64;
+            let host = call.host();
+            let window = call.window().to_owned();
+            match wait_stopped(&host, &window, session, std::time::Duration::from_secs(timeout_secs)).await {
+                StopWait::Stopped { thread_id, frame, waited_ms } => {
+                    let location = frame.path.as_ref().map(|p| {
+                        json!({
+                            "file": call.display(p.as_ref()),
+                            "line": frame.line + 1, // 1-based for the agent
+                            "column": frame.column + 1,
+                        })
+                    });
+                    Output::json(json!({
+                        "sessionId": session.0,
+                        "stopped": true,
+                        "waitedMs": waited_ms,
+                        "stoppedAt": {
+                            "threadId": thread_id,
+                            "frameId": frame.id,
+                            "function": frame.name,
+                            "location": location,
+                        },
+                    }))
+                }
+                StopWait::Ended => Output::json(json!({
+                    "sessionId": session.0,
+                    "stopped": false,
+                    "ended": true,
+                    "note": "the session ended while waiting (program exited or detached)",
+                })),
+                StopWait::Timeout => Output::json(json!({
+                    "sessionId": session.0,
+                    "stopped": false,
+                    "note": format!(
+                        "still running after {timeout_secs}s — no breakpoint was hit; \
+check breakpoints with set_breakpoint, wait again, or poll get_debug_state"
+                    ),
+                })),
+            }
+        },
+    )
+    .param(Param::optional("sessionId", ParamType::Integer, "Session id; required when several sessions are live"))
+    .param(Param::optional("timeoutSeconds", ParamType::Integer, "Give up after this many seconds (1-300, default 30)"))
+}
+
 fn evaluate_expression() -> Tool {
     Tool::new(
         "evaluate_expression",
         "Read-only evaluation of an expression in a stopped debug session's frame context \
 (watch/repl semantics of the adapter). `frameId` defaults to the first stopped thread's top \
 frame; pass one from get_debug_state to evaluate in another frame. The session must be \
-stopped — poll get_debug_state first.",
+stopped — wait_for_stop blocks until it is, get_debug_state reports the current state.",
         |call| async move {
             let expression = call.str("expression")?;
             let session = resolve_session(&call, positive_or_invalid("sessionId", call.opt_i64("sessionId")?)?)?;

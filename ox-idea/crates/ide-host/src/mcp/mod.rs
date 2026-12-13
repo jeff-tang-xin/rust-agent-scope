@@ -45,6 +45,7 @@ const BUILTIN_ONLY: &[&str] = &[
     "remove_breakpoint",
     "debug_control",
     "get_debug_state",
+    "wait_for_stop",
     "evaluate_expression",
     // 构建/运行/进程
     "build_project",
@@ -411,24 +412,75 @@ mod tests {
         assert!(!flag(&tools, "ide_action"));
     }
 
-    /// 防漂移契约：内置手册（常驻核心 + 场景手册）必须覆盖全部 IDE 语义工具名。
-    /// 新增工具不写进任一手册，本测试即红——「智能体深刻了解 IDE」是可维护的
-    /// 不变式，不是一次性文档。确属无需引导的工具须显式列名豁免并说明理由。
+    /// 防漂移契约（双向，且不带膨胀激励）：
+    /// ① 正向：有副作用的工具（`!read_only`——触发信任门禁或确认弹窗的）必须被内置
+    ///    手册（常驻核心 + 场景手册）覆盖：写/执行类工具的参数纪律与确认语义要靠
+    ///    手册传递，只靠 schema 描述不够。只读工具不强制——其描述常驻可见，逐名
+    ///    罗列只会激励手册只涨不缩（结构性膨胀）。
+    /// ② 反向：手册反引号内提及的 snake_case 标识必须真实存在（IDE 工具名，或在
+    ///    KNOWN_NON_IDE_TOOLS 白名单内的 harness/宿主侧标识）——防止手册引用已
+    ///    下线或改名的工具误导模型。
     #[test]
-    fn oxidea_usage_skill_covers_all_builtin_tools() {
-        const EXEMPT: &[&str] = &[];
+    fn oxidea_usage_skill_covers_side_effect_tools_and_only_mentions_real_names() {
+        /// 手册可合法提及的非 IDE 标识：harness/宿主侧工具与既有代码名。
+        const KNOWN_NON_IDE_TOOLS: &[&str] = &[
+            // harness 智能体与框架工具
+            "agent_spawn",
+            "agent_send",
+            "blackboard_append",
+            "load_skill",
+            "db_dml",
+            // 浏览器内置工具
+            "browser_click",
+            "browser_close",
+            "browser_drag",
+            "browser_evaluate",
+            "browser_hover",
+            "browser_navigate",
+            "browser_screenshot",
+            "browser_scroll_at",
+            "browser_snapshot",
+            "browser_type",
+            // 手册提及的既有代码标识（内部函数 / 契约测试名 / 协议帧名）
+            "assemble_agent",
+            "scenario_skills_parse_and_are_indexed",
+            "subagent_update",
+        ];
         let guides = agentscope_acp::oxidea_skill::all_guide_texts();
         assert!(guides.len() > 1, "常驻核心 + 场景手册都应在列: {}", guides.len());
-        let missing: Vec<String> = super::tools()
-            .into_iter()
-            .map(|t| t.metadata.name)
-            .filter(|name| {
-                !EXEMPT.contains(&name.as_str()) && !guides.iter().any(|g| g.contains(name.as_str()))
-            })
+        let joined = guides.join("\n");
+        let tools: Vec<ide_mcp::Tool> = super::tools().into_iter().map(|t| t.metadata).collect();
+        let ide_names: std::collections::HashSet<&str> =
+            tools.iter().map(|t| t.name.as_str()).collect();
+        // ① 正向：副作用工具必须被手册覆盖（比旧契约收窄：只读工具不强制罗列）。
+        let missing: Vec<&str> = tools
+            .iter()
+            .filter(|t| !t.read_only)
+            .map(|t| t.name.as_str())
+            .filter(|name| !joined.contains(name))
             .collect();
         assert!(
             missing.is_empty(),
-            "IDE 操作指南（核心 + 场景手册）未覆盖工具: {missing:?}——补进 agentscope-acp/src/oxidea_skill.rs 或显式豁免"
+            "有副作用的工具未被手册覆盖: {missing:?}——写进 agentscope-acp/src/oxidea_skill.rs（写/执行类工具的参数纪律与确认语义必须在手册里）"
+        );
+        // ② 反向：反引号内的 snake_case 标识必须真实存在（split('`') 的奇数位段即
+        // 反引号内内容；含大写/连字符/空格的段不是工具名，直接放行）。
+        let mut stale: Vec<&str> = guides
+            .iter()
+            .flat_map(|g| g.split('`').enumerate())
+            .filter(|(i, seg)| i % 2 == 1 && seg.contains('_'))
+            .map(|(_, seg)| seg)
+            .filter(|seg| {
+                seg.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && !ide_names.contains(*seg)
+                    && !KNOWN_NON_IDE_TOOLS.contains(seg)
+            })
+            .collect();
+        stale.sort_unstable();
+        stale.dedup();
+        assert!(
+            stale.is_empty(),
+            "手册提及了不存在的 snake_case 标识: {stale:?}——IDE 工具名以 ide-host mcp 注册为准；若属 harness/宿主侧标识，核实后加入 KNOWN_NON_IDE_TOOLS"
         );
     }
 

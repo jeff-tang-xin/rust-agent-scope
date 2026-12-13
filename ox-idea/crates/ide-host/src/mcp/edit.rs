@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 pub fn tools() -> Vec<Tool> {
     vec![
         create_new_file(),
+        edit_file(),
         apply_patch(),
         format::reformat_file(),
         rename::rename_refactoring(),
@@ -301,6 +302,132 @@ Note: Creates any necessary parent directories automatically",
     ))
 }
 
+// --- edit_file ----------------------------------------------------------------------
+
+fn edit_file() -> Tool {
+    Tool::new(
+        "edit_file",
+        "Perform exact string replacement in an existing project file. oldString must \
+appear exactly once unless replaceAll is true. Changes go through the document layer: \
+an open editor's unsaved buffer is patched in place (and left unsaved), other files are \
+opened transiently, saved and closed. The result carries post-edit diagnostics of the \
+edited file (\"Post-edit analysis\") — a new error there is one you introduced. For new \
+files use create_new_file.",
+        |call| async move {
+            let raw = call.str("pathInProject")?;
+            let path = call.resolve_writable(&raw).await?;
+            let old = call.str("oldString")?;
+            let new = call.str("newString")?;
+            let replace_all = call.flag("replaceAll", false)?;
+            if !path.is_file() {
+                return Err(IdeError::not_found(format!("File not found: {raw}")));
+            }
+            let feedback_path = path.clone();
+            let dirty = replace_in_file(&call, path, &old, &new, replace_all).await?;
+            let feedback = post_edit_problems(&call, &[feedback_path]).await;
+            let mut out = String::from(SUCCESS);
+            if dirty {
+                out.push_str(" patched the unsaved editor buffer");
+            }
+            out.push_str(&feedback);
+            Ok(Output::text(out))
+        },
+    )
+    .write()
+    .param(Param::required(
+        "pathInProject",
+        ParamType::String,
+        "Path of the file to edit, relative to the project root",
+    ))
+    .param(Param::required(
+        "oldString",
+        ParamType::String,
+        "Exact text to replace; must be unique in the file unless replaceAll is true",
+    ))
+    .param(Param::required("newString", ParamType::String, "Replacement text"))
+    .param(Param::optional(
+        "replaceAll",
+        ParamType::Boolean,
+        "Replace every occurrence instead of requiring a unique match (default: false)",
+    ))
+}
+
+/// Replaces occurrences of `old` with `new` in `text`. Without `replace_all` the match
+/// must be unique; with it every occurrence is replaced. An empty `old` is rejected:
+/// it would "match" at every boundary and corrupt the file.
+fn replace_occurrences(text: &str, old: &str, new: &str, replace_all: bool) -> Result<String, String> {
+    if old.is_empty() {
+        return Err("oldString must not be empty".to_owned());
+    }
+    let count = text.matches(old).count();
+    if count == 0 {
+        return Err("oldString not found in the file — take it verbatim from a fresh read".to_owned());
+    }
+    if !replace_all && count > 1 {
+        return Err(format!(
+            "oldString occurs {count} times — it must be unique, or set replaceAll to replace every occurrence"
+        ));
+    }
+    Ok(text.replacen(old, new, if replace_all { usize::MAX } else { 1 }))
+}
+
+/// Replaces `old` with `new` in `path` through the document layer, mirroring the Update
+/// operation of `apply_patch`: the open document — the editor's buffer when the file is
+/// open, else a transient one — is snapshotted, checked, diffed and applied as a
+/// workspace edit (Local History records it like the IDE's own edits). Returns whether
+/// an unsaved editor buffer was patched.
+async fn replace_in_file(call: &Call, path: PathBuf, old: &str, new: &str, replace_all: bool) -> IdeResult<bool> {
+    let host = call.host();
+    let project = call.project().clone();
+    let edited = path.clone();
+    let (old, new) = (old.to_owned(), new.to_owned());
+    let (edit, dirty) = host
+        .blocking(move || {
+            refresh_from_disk(&project, std::slice::from_ref(&path));
+            let info = project.documents.open(&path)?;
+            let result = (|| {
+                let snap = project.documents.text_snapshot(info.id)?;
+                let dirty = project.documents.is_dirty(info.id)?;
+                let replaced = replace_occurrences(&snap.text, &old, &new, replace_all).map_err(IdeError::invalid)?;
+                let text = ide_text::Document::new(&snap.text);
+                let edits = text
+                    .diff(&replaced)
+                    .changes
+                    .into_iter()
+                    .map(|c| TextEdit {
+                        range: Range::new(text.offset_to_pos(c.from), text.offset_to_pos(c.to)),
+                        new_text: c.insert,
+                    })
+                    .collect();
+                Ok((
+                    WorkspaceEdit {
+                        files: vec![FileEdit::Edit {
+                            path: path.clone().into(),
+                            edits,
+                            version: Some(
+                                i32::try_from(snap.version)
+                                    .map_err(|_| IdeError::invalid("document version is out of range"))?,
+                            ),
+                        }],
+                        preconditions: Vec::new(),
+                    },
+                    dirty,
+                ))
+            })();
+            project.documents.close(info.id);
+            result
+        })
+        .await?;
+    let edit = crate::ops::lsp::prepare_workspace_edit(&host, call.window(), edit).await?;
+    let line = first_changed_line(&edit);
+    let result = crate::ops::lsp::apply_workspace_edit(&host, call.window(), edit).await;
+    if result.is_ok() {
+        call.project.sink.emit(IdeEvent::AgentEdit { path: edited.into(), line });
+    }
+    result?;
+    Ok(dirty)
+}
+
 // --- apply_patch --------------------------------------------------------------------
 
 fn apply_patch() -> Tool {
@@ -568,5 +695,20 @@ mod tests {
             preconditions: Vec::new(),
         };
         assert_eq!(first_changed_line(&create), None);
+    }
+
+    #[test]
+    fn replace_occurrences_requires_unique_match_unless_replace_all() {
+        assert_eq!(replace_occurrences("a b c", "a", "x", false).unwrap(), "x b c");
+        assert_eq!(replace_occurrences("a b a", "a", "x", true).unwrap(), "x b x");
+        assert_eq!(
+            replace_occurrences("one\ntwo\none", "one", "1", true).unwrap(),
+            "1\ntwo\n1"
+        );
+        assert_eq!(replace_occurrences("abc", "b", "xyz", false).unwrap(), "axyzc");
+        assert!(replace_occurrences("abc", "z", "x", false).unwrap_err().contains("not found"));
+        let err = replace_occurrences("a b a", "a", "x", false).unwrap_err();
+        assert!(err.contains("2 times") && err.contains("replaceAll"), "{err}");
+        assert!(replace_occurrences("abc", "", "x", false).unwrap_err().contains("empty"));
     }
 }

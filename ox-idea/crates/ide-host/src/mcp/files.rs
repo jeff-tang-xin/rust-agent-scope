@@ -9,12 +9,14 @@ use crate::mcp::util::{
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use serde::Serialize;
 use serde_json::json;
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const DEFAULT_READ_LIMIT: i64 = 2000;
 const MAX_READ_LIMIT: i64 = 5000;
-/// Longer lines are cut (minified files would flood the context), in UTF-16 units.
+/// Longer lines are cut (minified files would flood the context) and carry a
+/// `TRUNCATED_SUFFIX` marker, counted in UTF-16 units.
 const MAX_LINE_LENGTH: usize = 2000;
 const DEFAULT_TREE_DEPTH: i64 = 5;
 
@@ -72,7 +74,8 @@ fn positive(call: &Call, name: &str, default: i64) -> IdeResult<i64> {
 
 /// Lines `start..` of `text` as `L<n>: <line>`; when more than `max_lines` remain, the first
 /// and the last halves of the budget with a `…N lines truncated…` marker between them.
-/// Lines are the editor's: a trailing line break starts an empty last line.
+/// Lines are the editor's: a trailing line break starts an empty last line. A line longer
+/// than `MAX_LINE_LENGTH` UTF-16 units is cut and ends with a `…[truncated]` marker.
 fn render_slice(text: &str, start: usize, max_lines: usize) -> IdeResult<String> {
     let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let count = lines.len();
@@ -103,24 +106,28 @@ fn render_slice(text: &str, start: usize, max_lines: usize) -> IdeResult<String>
     Ok(out)
 }
 
-/// `line` cut to [`MAX_LINE_LENGTH`] UTF-16 units, or as many characters when the cut would
-/// split a surrogate pair (as JetBrains does).
-fn format_line(line: &str) -> &str {
+/// Suffix appended to a cut line: a clipped line must never be mistaken for the
+/// real content (e.g. when an `edit_file` `old_string` is composed from it).
+const TRUNCATED_SUFFIX: &str = "…[truncated]";
+
+/// UTF-16 units of `s` (what the editor and JetBrains APIs count).
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// `line` cut so content + [`TRUNCATED_SUFFIX`] fit within [`MAX_LINE_LENGTH`]
+/// UTF-16 units. A char straddling the boundary (half of a surrogate pair) is
+/// dropped rather than kept.
+fn format_line(line: &str) -> Cow<'_, str> {
+    let budget = MAX_LINE_LENGTH - utf16_len(TRUNCATED_SUFFIX);
     let mut units = 0;
     for (i, c) in line.char_indices() {
-        if units >= MAX_LINE_LENGTH {
-            return &line[..i];
-        }
-        if units + c.len_utf16() > MAX_LINE_LENGTH {
-            // A pair across the boundary: keep MAX_LINE_LENGTH characters instead.
-            return match line.char_indices().nth(MAX_LINE_LENGTH) {
-                Some((cut, _)) => &line[..cut],
-                None => line,
-            };
+        if units >= budget || units + c.len_utf16() > budget {
+            return Cow::Owned(format!("{}{TRUNCATED_SUFFIX}", &line[..i]));
         }
         units += c.len_utf16();
     }
-    line
+    Cow::Borrowed(line)
 }
 
 // --- list_directory_tree -------------------------------------------------------
@@ -267,14 +274,23 @@ mod tests {
     }
 
     #[test]
-    fn cuts_long_lines_at_utf16_units() {
+    fn cuts_long_lines_with_a_truncated_marker() {
+        // Over-limit lines are cut at the content budget and carry a marker; the
+        // rendered line (content + marker) is exactly MAX_LINE_LENGTH units.
         let long = "x".repeat(2100);
-        assert_eq!(format_line(&long).len(), MAX_LINE_LENGTH);
-        // A pair across the boundary keeps 2000 characters.
-        let pair = format!("{}😀{}", "x".repeat(1999), "y".repeat(10));
-        assert_eq!(format_line(&pair).chars().count(), MAX_LINE_LENGTH);
-        assert!(format_line(&pair).ends_with('😀'));
-        let short = format!("{}😀", "x".repeat(1998));
-        assert_eq!(format_line(&short), short);
+        let cut = format_line(&long);
+        assert!(cut.ends_with(TRUNCATED_SUFFIX));
+        assert_eq!(utf16_len(&cut), MAX_LINE_LENGTH);
+        // A line exactly at the content budget passes through untouched.
+        let exact = "x".repeat(MAX_LINE_LENGTH - utf16_len(TRUNCATED_SUFFIX));
+        assert!(matches!(format_line(&exact), Cow::Borrowed(_)));
+        // A surrogate pair straddling the budget is dropped whole.
+        let pair = format!("{}😀{}", "x".repeat(1987), "y".repeat(10));
+        let cut = format_line(&pair);
+        assert!(cut.ends_with(TRUNCATED_SUFFIX));
+        assert!(!cut.contains('😀'));
+        // Within budget (whole pair included) passes through untouched.
+        let short = format!("{}😀", "x".repeat(1980));
+        assert_eq!(&*format_line(&short), short.as_str());
     }
 }

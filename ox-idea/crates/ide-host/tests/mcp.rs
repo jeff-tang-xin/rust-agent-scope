@@ -83,13 +83,25 @@ impl Harness {
     async fn json(&self, name: &str, args: Value) -> Value {
         serde_json::from_str(&self.call(name, args).await).unwrap()
     }
+    /// Calls a tool and returns its output or error message — indifferent to which one.
+    async fn outcome(&self, name: &str, args: Value) -> Result<String, String> {
+        let (host, root, name) = (self.host.clone(), self.root.clone(), name.to_owned());
+        tokio::task::spawn_blocking(move || {
+            Registry::new(host).call(&root, &name, &args.to_string(), CancellationToken::new())
+        })
+        .await
+        .unwrap()
+        .map_err(|e| match e {
+            ide_mcp::ToolCallError::Failed(e) | ide_mcp::ToolCallError::UnknownTool(e) => e,
+        })
+    }
     /// Calls a tool that asks for confirmation, approving the request.
     async fn confirmed(&self, name: &str, args: Value) -> Value {
         self.events.lock().unwrap().clear(); // stale requests would be answered instead
         let call = self.json(name, args);
         let allow = async {
             let id = self.request().await;
-            self.host.mcp_requests.answer("main", id, true, None).unwrap();
+            self.host.mcp_requests.answer("main", id, true, None, false).unwrap();
         };
         let (result, ()) = tokio::join!(call, allow);
         result
@@ -100,7 +112,7 @@ impl Harness {
         let call = self.error(name, args);
         let deny = async {
             let id = self.request().await;
-            self.host.mcp_requests.answer("main", id, false, None).unwrap();
+            self.host.mcp_requests.answer("main", id, false, None, false).unwrap();
         };
         let (error, ()) = tokio::join!(call, deny);
         error
@@ -111,6 +123,12 @@ impl Drop for Harness {
         self.host.close_project("main");
         self.host.close_project("second");
     }
+}
+
+/// Answers the next pending request of the "main" window.
+async fn answer_next(h: &Harness, allow: bool, remember: bool) {
+    let id = h.request().await;
+    h.host.mcp_requests.answer("main", id, allow, None, remember).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -219,6 +237,76 @@ async fn project_path_argument_routes_to_another_open_project() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn edit_file_replaces_exact_text_and_reports_post_edit_problems() {
+    let h = Harness::new();
+    h.trust().await;
+    let output = h
+        .call(
+            "edit_file",
+            json!({"pathInProject":"src/a.txt","oldString":"old text","newString":"new content"}),
+        )
+        .await;
+    assert!(output.contains("Post-edit analysis"), "{output}");
+    assert_eq!(std::fs::read_to_string(h.root.join("src/a.txt")).unwrap(), "new content\nneedle needle\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_file_patches_unsaved_buffer_in_place_and_leaves_it_unsaved() {
+    let h = Harness::new();
+    h.trust().await;
+    let p = h.host.project("main").unwrap();
+    let path = h.root.join("src/a.txt");
+    let doc = p.documents.open(&path).unwrap();
+    p.documents
+        .edit(doc.id, doc.version, ChangeSet { changes: vec![TextChange { from: 0, to: 3, insert: "unsaved".into() }] })
+        .unwrap();
+    let output = h
+        .call(
+            "edit_file",
+            json!({"pathInProject":"src/a.txt","oldString":"unsaved text","newString":"agent text"}),
+        )
+        .await;
+    assert!(output.contains("unsaved editor buffer"), "{output}");
+    assert_eq!(p.documents.text_snapshot(doc.id).unwrap().text, "agent text\nneedle needle\n");
+    assert!(p.documents.is_dirty(doc.id).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "old text\nneedle needle\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_file_rejects_ambiguous_or_missing_old_string_without_touching_disk() {
+    let h = Harness::new();
+    h.trust().await;
+    let before = std::fs::read_to_string(h.root.join("src/a.txt")).unwrap();
+    let error = h
+        .error(
+            "edit_file",
+            json!({"pathInProject":"src/a.txt","oldString":"needle","newString":"pin"}),
+        )
+        .await;
+    assert!(error.contains("2 times") && error.contains("replaceAll"), "{error}");
+    let error = h
+        .error(
+            "edit_file",
+            json!({"pathInProject":"src/a.txt","oldString":"missing","newString":"pin"}),
+        )
+        .await;
+    assert!(error.contains("not found"), "{error}");
+    assert_eq!(std::fs::read_to_string(h.root.join("src/a.txt")).unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_file_replace_all_rewrites_every_occurrence() {
+    let h = Harness::new();
+    h.trust().await;
+    h.call(
+        "edit_file",
+        json!({"pathInProject":"src/a.txt","oldString":"needle","newString":"pin","replaceAll":true}),
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(h.root.join("src/a.txt")).unwrap(), "old text\npin pin\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mutations_preserve_unsaved_text_and_reject_metadata_and_escapes() {
     let h = Harness::new();
     h.trust().await;
@@ -278,8 +366,8 @@ async fn execution_requires_a_window_and_denial_never_runs_a_build() {
     let denied = h.error("build_project", json!({}));
     let answer = async {
         let id = h.request().await;
-        assert!(h.host.mcp_requests.answer("other", id, true, None).is_err());
-        h.host.mcp_requests.answer("main", id, false, None).unwrap();
+        assert!(h.host.mcp_requests.answer("other", id, true, None, false).is_err());
+        h.host.mcp_requests.answer("main", id, false, None, false).unwrap();
     };
     let (error, ()) = tokio::join!(denied, answer);
     assert!(error.contains("denied by the user"), "{error}");
@@ -293,6 +381,65 @@ async fn execution_requires_a_window_and_denial_never_runs_a_build() {
     };
     let (error, ()) = tokio::join!(closed, close);
     assert!(error.contains("window closed"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remembered_approval_skips_further_dialogs_until_the_window_closes() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    h.events.lock().unwrap().clear();
+
+    // A denial never sticks, even when the answer carries remember=true.
+    let denied = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(h.outcome("build_project", json!({})), answer_next(&h, false, true))
+    })
+    .await
+    .unwrap()
+    .0;
+    let error = denied.expect_err("a denial must fail the call");
+    assert!(error.contains("denied by the user"), "{error}");
+
+    // The dialog is back on the next call; approve without remembering. The call
+    // then runs to the same outcome every time: no build system in the scratch project.
+    h.events.lock().unwrap().clear();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(h.outcome("build_project", json!({})), answer_next(&h, true, false))
+    })
+    .await
+    .unwrap()
+    .0;
+
+    // Approve with "always allow": from now on no dialog is emitted.
+    h.events.lock().unwrap().clear();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(h.outcome("build_project", json!({})), answer_next(&h, true, true))
+    })
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(second, first);
+    h.events.lock().unwrap().clear();
+    let third = tokio::time::timeout(std::time::Duration::from_secs(10), h.outcome("build_project", json!({})))
+        .await
+        .expect("a remembered tool must not wait for a dialog");
+    assert_eq!(third, first);
+    assert!(
+        !h.events.lock().unwrap().iter().any(|e| matches!(e, IdeEvent::McpRequest { .. })),
+        "no dialog may be emitted for a remembered tool"
+    );
+
+    // Closing the window forgets the remembered approval: the dialog is back.
+    h.host.mcp_requests.forget_window("main");
+    h.host.mcp_requests.set_ready("main", true);
+    h.events.lock().unwrap().clear();
+    let again = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(h.outcome("build_project", json!({})), answer_next(&h, true, true))
+    })
+    .await
+    .expect("the dialog must reappear after the window closes")
+    .0;
+    assert_eq!(again, first);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -378,7 +525,7 @@ async fn execute_reports_output_exit_code_and_requires_confirmation() {
     let denied = h.error("execute_run_configuration", json!({"configurationName":"MCP test"}));
     let deny = async {
         let id = h.request().await;
-        h.host.mcp_requests.answer("main", id, false, None).unwrap();
+        h.host.mcp_requests.answer("main", id, false, None, false).unwrap();
     };
     let (error, ()) = tokio::join!(denied, deny);
     assert!(error.contains("denied by the user"));
@@ -387,7 +534,7 @@ async fn execute_reports_output_exit_code_and_requires_confirmation() {
     let run = h.json("execute_run_configuration", json!({"configurationName":"MCP test","timeout":10000}));
     let allow = async {
         let id = h.request().await;
-        h.host.mcp_requests.answer("main", id, true, None).unwrap();
+        h.host.mcp_requests.answer("main", id, true, None, false).unwrap();
     };
     let (result, ()) = tokio::join!(run, allow);
     assert_eq!(result["exitCode"], 7);
@@ -461,7 +608,7 @@ async fn debug_tools_are_listed_with_correct_read_only_flags() {
     h.trust().await; // untrusted projects only list read-only tools
     let tools = Registry::new(h.host.clone()).tools(&h.root).unwrap();
     let write_tools = ["start_debug_session", "set_breakpoint", "remove_breakpoint", "debug_control", "stop_debug_session"];
-    let read_tools = ["get_debug_state", "evaluate_expression"];
+    let read_tools = ["get_debug_state", "evaluate_expression", "wait_for_stop"];
     for name in write_tools.iter().chain(read_tools.iter()) {
         let tool = tools.iter().find(|t| t.name == *name).unwrap_or_else(|| panic!("{name} not listed"));
         assert_eq!(tool.read_only, read_tools.contains(name), "{name} read_only flag");
@@ -530,6 +677,9 @@ async fn debug_tools_validate_arguments_and_report_missing_sessions() {
     assert!(h.error("stop_debug_session", json!({"sessionId":99}))
         .await
         .contains("not found"));
+    assert!(h.error("wait_for_stop", json!({})).await.contains("no live debug session"));
+    assert!(h.error("wait_for_stop", json!({"sessionId":0})).await.contains("positive"));
+    assert!(h.error("wait_for_stop", json!({"sessionId":99})).await.contains("not found"));
 
     // Read-only polling works without a session and points at the next step.
     let state = h.json("get_debug_state", json!({})).await;
