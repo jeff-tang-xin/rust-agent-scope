@@ -430,6 +430,7 @@ mod tests {
             "blackboard_append",
             "load_skill",
             "db_dml",
+            "ssh_exec",
             // 浏览器内置工具
             "browser_click",
             "browser_close",

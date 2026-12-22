@@ -168,6 +168,9 @@ pub fn ox_tool_provider(host: Arc<Host>) -> OxToolProvider {
         // 无连接时为空不注册）。
         let mut tools = tools;
         tools.extend(crate::ox_db_tools::db_tools(host.clone(), cwd));
+        // SSH 配置（Settings › Tools › SSH Configurations）→ ssh_exec 工具（复用 SshManager
+        // 的会话与凭据管理，Agent 不接触密码、每次调用走用户确认；无配置时为空不注册）。
+        tools.extend(crate::ox_ssh_tools::ssh_tools(host.clone()));
         // 记忆锚 `<项目根>/.oxidea/agent`：与 memory_save 工具同根，跨 worktree 共享项目记忆。
         // 记忆是 per-user 状态：确保它留在版本库之外（与 /shelf/、/changelists.json 同一套机制）。
         let memory_root = ide_core::project_dir::path(&project, "agent");

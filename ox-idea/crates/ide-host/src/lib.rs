@@ -11,6 +11,7 @@ mod kotlin_bridge;
 pub mod mcp;
 pub mod notebook;
 pub mod ops;
+pub mod ox_ssh_tools;
 pub mod ox_tools;
 pub mod ox_db_tools;
 mod phpstan;
