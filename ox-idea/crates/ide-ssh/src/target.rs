@@ -449,6 +449,50 @@ fn parse_config_file(
     }
 }
 
+/// `Host` aliases of `~/.ssh/config` (and its `Include`d files), in file order without
+/// duplicates. Wildcard patterns (`*`, `?`, `!`) are skipped: they name no single host.
+/// Every returned alias works as an [`SshTarget::host`] with [`SshAuth::OpenSsh`].
+pub fn config_host_aliases(config: Option<&Path>) -> Vec<String> {
+    let mut aliases = Vec::new();
+    if let Some(path) = config {
+        collect_host_aliases(path, &mut aliases, 0);
+    }
+    aliases
+}
+
+fn collect_host_aliases(path: &Path, aliases: &mut Vec<String>, depth: usize) {
+    if depth >= 8 {
+        return;
+    }
+    let Ok(contents) = std::fs::read_to_string(path) else { return };
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for line in contents.lines() {
+        let Some((key, value)) = split_directive(line) else { continue };
+        match key.to_ascii_lowercase().as_str() {
+            "host" => {
+                for pattern in split_args(value) {
+                    if pattern.is_empty() || pattern.contains(['*', '?', '!']) {
+                        continue;
+                    }
+                    if !aliases.contains(&pattern) {
+                        aliases.push(pattern);
+                    }
+                }
+            }
+            "include" => {
+                for raw in split_args(value) {
+                    let expanded = expand(&raw);
+                    let pat = if expanded.is_relative() { base_dir.join(expanded) } else { expanded };
+                    for file in expand_include_glob(&pat) {
+                        collect_host_aliases(&file, aliases, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// One `~/.ssh/config` lookup (a missing or unreadable file means defaults).
 fn config_hop(
     config: Option<&Path>,
@@ -675,6 +719,28 @@ mod tests {
         assert_eq!(policy("ask"), HostKeyPolicy::Ask);
         assert_eq!(policy("null"), HostKeyPolicy::Off);
         assert_eq!(policy("other"), HostKeyPolicy::Ask);
+    }
+
+    #[test]
+    fn lists_ssh_config_host_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("conf.d");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("work.conf"), "Host work-box work-box.lan\n  User ops\nHost *.wild\n  User x\n")
+            .unwrap();
+        let config = tmp.path().join("config");
+        std::fs::write(
+            &config,
+            "Include conf.d/*.conf\n\nHost db-bastion edge\n  HostName 10.0.0.5\n\nHost *\n  ServerAliveInterval 30\n\n\
+             Host db-bastion\n  User again\n\nHost !neg \"literal name\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config_host_aliases(Some(&config)),
+            ["work-box", "work-box.lan", "db-bastion", "edge", "literal name"]
+        );
+        assert!(config_host_aliases(None).is_empty());
+        assert!(config_host_aliases(Some(&tmp.path().join("missing"))).is_empty());
     }
 
     #[test]

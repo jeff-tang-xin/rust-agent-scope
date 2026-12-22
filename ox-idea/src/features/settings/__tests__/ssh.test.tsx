@@ -9,7 +9,13 @@ import { applySettings, closeSettings, openSettings, resetPage, useSettingsDialo
 import { SettingsFooter } from "../dialog/SettingsDialog";
 import { SSH_PAGES } from "../pages/ssh";
 
-const mocks = vi.hoisted(() => ({ store: vi.fn(), test: vi.fn(), needsSecret: vi.fn(), trust: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  store: vi.fn(),
+  test: vi.fn(),
+  needsSecret: vi.fn(),
+  trust: vi.fn(),
+  configHosts: vi.fn(),
+}));
 vi.mock("@/platform/ipc", async (original) => {
   const actual = await original<typeof import("@/platform/ipc")>();
   return {
@@ -21,6 +27,7 @@ vi.mock("@/platform/ipc", async (original) => {
       sshTest: mocks.test,
       sshNeedsSecret: mocks.needsSecret,
       sshTrustHost: mocks.trust,
+      sshConfigHosts: mocks.configHosts,
     },
   };
 });
@@ -39,6 +46,7 @@ beforeEach(() => {
   mocks.needsSecret.mockResolvedValue({ status: "ok", data: true });
   mocks.test.mockResolvedValue({ status: "ok", data: "Connected" });
   mocks.trust.mockResolvedValue({ status: "ok", data: null });
+  mocks.configHosts.mockResolvedValue([]);
 });
 afterEach(() => {
   cleanup();
@@ -274,12 +282,27 @@ describe("SSH configuration credentials", () => {
     mount();
     enterSecret();
     await user.click(screen.getByRole("button", { name: "Authentication type" }));
-    await user.click(await screen.findByRole("option", { name: "Key pair (OpenSSH or PuTTY)" }));
+    await user.click(await screen.findByRole("option", { name: "Key pair (OpenSSH)" }));
     expect(screen.getByLabelText("Passphrase")).toHaveValue("");
     expect(useSettingsDialog.getState().stagedSecrets).toEqual({});
     await user.click(screen.getByRole("button", { name: "Authentication type" }));
     await user.click(await screen.findByRole("option", { name: "Password" }));
     expect(screen.getByLabelText("Password")).toHaveValue("");
     expect(mocks.store).not.toHaveBeenCalled();
+  });
+
+  it("imports ~/.ssh/config Host aliases and skips hosts already configured", async () => {
+    mount("openSsh");
+    mocks.configHosts.mockResolvedValue(["box", "127.0.0.1", "edge"]);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Import from ~/.ssh/config" }));
+    expect(await screen.findByRole("option", { name: /box/ })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /edge/ })).toBeInTheDocument();
+    expect(screen.getAllByRole("option", { name: /127\.0\.0\.1/ })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+    await screen.findByText("Connected");
+    expect(mocks.test.mock.calls[0]?.[0]).toMatchObject({ name: "box", host: "box", auth: "openSsh" });
+    await user.click(screen.getByRole("button", { name: "Import from ~/.ssh/config" }));
+    expect(await screen.findByText("No new hosts in ~/.ssh/config.")).toBeInTheDocument();
   });
 });

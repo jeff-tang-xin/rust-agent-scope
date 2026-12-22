@@ -232,13 +232,39 @@ function Details({
   );
 }
 
-/** The OX agent's `AGENTSCOPE_*` env key that is not a model profile (`max_iters` in agentscope-acp). */
+/** The OX agent's `AGENTSCOPE_*` env keys that are not a model profile (read in agentscope-acp `session.rs`). */
 const OX_ENV_KEYS = {
   maxIters: "AGENTSCOPE_MAX_ITERS",
+  compactMessages: "AGENTSCOPE_COMPACT_TRIGGER_MESSAGES",
+  compactTokens: "AGENTSCOPE_COMPACT_TRIGGER_TOKENS",
+  compactReserved: "AGENTSCOPE_COMPACT_RESERVED",
+  memoryFlushEvery: "AGENTSCOPE_MEMORY_FLUSH_EVERY",
 } as const;
 
 /** ReAct iteration caps offered for the OX agent; an unset key means the default (100). */
 const OX_MAX_ITERS = ["30", "50", "100", "200", "500"] as const;
+
+/** Compaction threshold inputs of the OX agent; an unset key means the compactor's default. */
+const OX_COMPACTION_FIELDS = [
+  {
+    id: "ox-compact-messages",
+    key: OX_ENV_KEYS.compactMessages,
+    label: "Trigger messages",
+    placeholder: "Default (200)",
+  },
+  {
+    id: "ox-compact-tokens",
+    key: OX_ENV_KEYS.compactTokens,
+    label: "Trigger tokens",
+    placeholder: "Auto (window − reserve)",
+  },
+  {
+    id: "ox-compact-reserved",
+    key: OX_ENV_KEYS.compactReserved,
+    label: "Token reserve",
+    placeholder: "Default (20000)",
+  },
+] as const;
 
 /**
  * Structured model configuration for the in-process OX agent, projected onto the
@@ -300,6 +326,58 @@ function OxModelFields({
       <p className={styles.hint}>
         <T>ID is required; the model falls back to it and the adapter to openai. Changes apply to new sessions.</T>
       </p>
+      <h4 className={styles.section}>
+        <T>Context compaction</T>
+      </h4>
+      <p className={styles.hint}>
+        <T>
+          The context window comes from the profile's Context window (tokens); these override when a session is
+          compacted. 0 messages turns the message count trigger off.
+        </T>
+      </p>
+      {OX_COMPACTION_FIELDS.map(({ id, key, label, placeholder }) => (
+        <div key={id}>
+          <label className={styles.label} htmlFor={id}>
+            <T>{label}</T>
+          </label>
+          <div className={styles.controls}>
+            <Input
+              id={id}
+              mono
+              inputMode="numeric"
+              value={env?.[key] ?? ""}
+              disabled={saving}
+              placeholder={placeholder}
+              onChange={(e) => patch(key, e.target.value.replace(/\D/g, ""))}
+            />
+          </div>
+        </div>
+      ))}
+      <h4 className={styles.section}>
+        <T>Memory</T>
+      </h4>
+      <p className={styles.hint}>
+        <T>
+          Memory flush and consolidation run on the profile&apos;s auxiliary model when one is set, otherwise the main
+          model. Empty flushes after every turn.
+        </T>
+      </p>
+      <div>
+        <label className={styles.label} htmlFor="ox-memory-flush-every">
+          <T>Flush interval (seconds)</T>
+        </label>
+        <div className={styles.controls}>
+          <Input
+            id="ox-memory-flush-every"
+            mono
+            inputMode="numeric"
+            value={env?.[OX_ENV_KEYS.memoryFlushEvery] ?? ""}
+            disabled={saving}
+            placeholder="Default (every turn)"
+            onChange={(e) => patch(OX_ENV_KEYS.memoryFlushEvery, e.target.value.replace(/\D/g, ""))}
+          />
+        </div>
+      </div>
     </>
   );
 }

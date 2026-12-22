@@ -70,7 +70,7 @@ impl MemoryFlushMiddleware {
         Self {
             instance_id: INSTANCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             workspace,
-            model,
+            model: config.model.clone().unwrap_or(model),
             flush_prompt: config
                 .flush_prompt
                 .clone()
@@ -252,7 +252,7 @@ impl MemoryMaintenanceMiddleware {
         Self {
             instance_id: INSTANCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             workspace,
-            model,
+            model: config.model.clone().unwrap_or(model),
             consolidation_prompt: config.consolidation_prompt.clone().unwrap_or_default(),
             consolidation_max_tokens: config.consolidation_max_tokens,
             consolidation_min_gap: config.consolidation_min_gap,
@@ -531,5 +531,24 @@ mod tests {
         assert_eq!(flush.name(), "memory-flush");
         assert_eq!(maintenance.name(), "memory-maintenance");
         assert_eq!(flush.order(), 1);
+    }
+
+    /// `MemoryConfig.model` 配了专用模型（辅助模型）就用它；没配回落构造时传入的模型。
+    #[test]
+    fn memory_config_model_overrides_the_passed_model() {
+        let ws = memory_workspace();
+        let passed: Arc<dyn Model> = Arc::new(NoopModel);
+        let dedicated: Arc<dyn Model> = Arc::new(NoopModel);
+        let config = MemoryConfig { model: Some(Arc::clone(&dedicated)), ..Default::default() };
+        let flush = MemoryFlushMiddleware::new(Arc::clone(&ws), Arc::clone(&passed), &config);
+        let maintenance = MemoryMaintenanceMiddleware::new(Arc::clone(&ws), Arc::clone(&passed), &config);
+        assert!(Arc::ptr_eq(&flush.model, &dedicated), "flush 应使用 config.model");
+        assert!(Arc::ptr_eq(&maintenance.model, &dedicated), "consolidation 应使用 config.model");
+        // None → 回落传入的主模型。
+        let flush = MemoryFlushMiddleware::new(Arc::clone(&ws), Arc::clone(&passed), &MemoryConfig::default());
+        let maintenance =
+            MemoryMaintenanceMiddleware::new(Arc::clone(&ws), Arc::clone(&passed), &MemoryConfig::default());
+        assert!(Arc::ptr_eq(&flush.model, &passed));
+        assert!(Arc::ptr_eq(&maintenance.model, &passed));
     }
 }

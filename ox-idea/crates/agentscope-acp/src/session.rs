@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agentscope_core::event::{AgentEventKind, ConfirmResult};
 use agentscope_core::message::{Role, ToolResultState};
@@ -23,7 +24,7 @@ use agentscope_harness::tools_filesystem::FilesystemToolSet;
 use agentscope_harness::skill::WorkspaceSkillRepository;
 use agentscope_harness::tools_memory::MemoryToolSet;
 use agentscope_harness::workspace::WorkspaceManager;
-use agentscope_harness::{LoadSkillTool, MemoryConfig, ProposeSkillTool, SkillManageConfig, SkillManageTool};
+use agentscope_harness::{FlushTrigger, LoadSkillTool, MemoryConfig, ProposeSkillTool, SkillManageConfig, SkillManageTool};
 use agentscope_harness::{Filesystem, LocalFilesystem, LocalFsMode, PathPolicy};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -144,7 +145,7 @@ impl AcpSessionHub {
         let session_id = uuid::Uuid::new_v4().to_string();
         let mcp = connect_mcp(&cwd).await;
         let (agent, skill_commands, ide_snapshot) =
-            assemble_agent(&cwd, Arc::clone(&built.model), &self.env, mcp).map_err(RpcError::internal)?;
+            assemble_agent(&cwd, Arc::clone(&built.model), built.aux.clone(), &self.env, mcp).map_err(RpcError::internal)?;
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         let session = Arc::new(AcpSession {
             agent,
@@ -214,7 +215,7 @@ impl AcpSessionHub {
                 .map_err(RpcError::internal)?;
         let mcp = connect_mcp(&cwd).await;
         let (agent, skill_commands, ide_snapshot) =
-            assemble_agent(&cwd, Arc::clone(&built.model), &self.env, mcp).map_err(RpcError::internal)?;
+            assemble_agent(&cwd, Arc::clone(&built.model), built.aux.clone(), &self.env, mcp).map_err(RpcError::internal)?;
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         let session = Arc::new(AcpSession {
             agent: Arc::clone(&agent),
@@ -298,7 +299,7 @@ impl AcpSessionHub {
                 let plan_before = session.agent.is_plan_mode_active(None, &session_id);
                 let mcp = connect_mcp(session.cwd.to_str().unwrap_or_default()).await;
                 let (agent, skill_commands, ide_snapshot) =
-                    assemble_agent(session.cwd.to_str().unwrap_or_default(), Arc::clone(&built.model), &self.env, mcp)
+                    assemble_agent(session.cwd.to_str().unwrap_or_default(), Arc::clone(&built.model), built.aux.clone(), &self.env, mcp)
                         .map_err(RpcError::internal)?;
                 if plan_before {
                     agent.enter_plan_mode(None, &session_id).map_err(RpcError::internal)?;
@@ -511,6 +512,57 @@ fn max_iters_from(env: &[(String, String)]) -> usize {
         .unwrap_or(100)
 }
 
+/// 上下文压缩配置：`AGENTSCOPE_COMPACT_*` 可配（设置界面写入 env），未设或非法值用
+/// 压缩器缺省（见 `CompactionConfig::default`）。压缩窗口取模型 profile 的
+/// `maxInputTokens`（`ProfileModel::context_window_size`），这里只调阈值：
+/// - `AGENTSCOPE_COMPACT_TRIGGER_MESSAGES`：消息条数触发阈值，`0` = 不按条数触发；
+/// - `AGENTSCOPE_COMPACT_TRIGGER_TOKENS`：token 触发阈值，`0` = 动态（窗口 − reserved）；
+/// - `AGENTSCOPE_COMPACT_RESERVED`：动态模式下为输出预留的 token（须 > 0）。
+/// 超大工具结果卸载落盘目录锚 `.oxidea/evicted`（与截图同域；harness 缺省是 `.ox/evicted`）。
+fn compaction_config_from(env: &[(String, String)], cwd: &str) -> CompactionConfig {
+    let number = |name: &str| -> Option<usize> {
+        env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.trim().parse::<usize>().ok())
+    };
+    let mut config = CompactionConfig {
+        evict_large_results: Some(EvictLargeResultsConfig {
+            dir: Some(PathBuf::from(cwd).join(".oxidea/evicted")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    if let Some(n) = number("AGENTSCOPE_COMPACT_TRIGGER_MESSAGES") {
+        config.trigger_messages = n;
+    }
+    if let Some(n) = number("AGENTSCOPE_COMPACT_TRIGGER_TOKENS") {
+        config.trigger_tokens = n;
+    }
+    if let Some(n) = number("AGENTSCOPE_COMPACT_RESERVED").filter(|n| *n > 0) {
+        config.reserved = n;
+    }
+    config
+}
+
+/// 记忆 flush 节流策略：`AGENTSCOPE_MEMORY_FLUSH_EVERY` 可配（设置界面写入 env），
+/// 单位秒：
+/// - 缺省 / 空 / `0` → `FlushTrigger::Always`（每次 agent 调用后都 flush，框架缺省）；
+/// - `never`（大小写不敏感）→ `FlushTrigger::Never`（禁用每次调用的 flush）；
+/// - 正整数 N → `FlushTrigger::Throttled(Duration::from_secs(N))`（每 N 秒至多一次）。
+/// 非法值静默回落 `Always`（与压缩阈值同样的容错口径）。
+fn memory_flush_trigger_from(env: &[(String, String)]) -> FlushTrigger {
+    let raw = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("AGENTSCOPE_MEMORY_FLUSH_EVERY"))
+        .map(|(_, v)| v.trim())
+        .unwrap_or_default();
+    if raw.eq_ignore_ascii_case("never") {
+        return FlushTrigger::Never;
+    }
+    match raw.parse::<u64>() {
+        Ok(0) | Err(_) => FlushTrigger::Always,
+        Ok(secs) => FlushTrigger::Throttled(Duration::from_secs(secs)),
+    }
+}
+
 /// prompt 是否为 `/compact` 命令：全部文本块拼接后 trim 等于命令名。
 /// 纯函数便于测试；带附件/图片的 prompt 不算命令（原样进模型）。
 fn is_compact_command(content: &[ContentBlock]) -> bool {
@@ -680,10 +732,12 @@ async fn connect_mcp(cwd: &str) -> Option<Arc<agentscope_mcp::McpManager>> {
 
 /// 装配一个面向 ACP 会话的 agent：文件工具 + 本地 shell 锚定 cwd，
 /// 系统提示词声明工作目录与能力边界。`mcp` 先经 [`connect_mcp`] 建好
-/// （测试传 None 跳过 MCP 装配）。
+/// （测试传 None 跳过 MCP 装配）。`memory_model` 是记忆管线（flush / consolidation）
+/// 的专用模型——profile 配了 `auxModel` 时传辅助模型，未配置时传 None 回落主模型。
 fn assemble_agent(
     cwd: &str,
     model: Arc<dyn Model>,
+    memory_model: Option<Arc<dyn Model>>,
     env: &[(String, String)],
     mcp: Option<Arc<agentscope_mcp::McpManager>>,
 ) -> Result<(Arc<HarnessAgent>, Vec<Value>, Option<crate::IdeSnapshot>), String> {
@@ -956,21 +1010,20 @@ fn assemble_agent(
         .plan_file_directory(".oxidea/agent/specs")
         .plan_prompt(PLAN_PROMPT)
         .permission_context(permission)
-        // 超大工具结果卸载：落盘目录与截图同域（`.oxidea/`）——不显式给的话
-        // harness 默认锚 `<workspace>/.ox/evicted/`，ox-idea 的隐藏目录域是 .oxidea。
-        .compaction(CompactionConfig {
-            evict_large_results: Some(EvictLargeResultsConfig {
-                dir: Some(PathBuf::from(cwd).join(".oxidea/evicted")),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        // 压缩阈值可配（`AGENTSCOPE_COMPACT_*`，设置界面写入 env）；超大工具结果
+        // 卸载落盘目录与截图同域（`.oxidea/`）——不显式给的话 harness 默认锚
+        // `<workspace>/.ox/evicted/`，ox-idea 的隐藏目录域是 .oxidea。
+        .compaction(compaction_config_from(env, cwd));
     if let Some(ws) = &memory_ws {
         // 记忆管线参数化：抽取 / 合并提示词换成内置 agent 专用版（带证据的过程性
-        // 教训、用户纠正优先）；节流与预算保持框架默认。
+        // 教训、用户纠正优先）；模型用 profile 的辅助模型（`auxModel`，与图片描述同一
+        // 实例），没配则 config.model 为 None → middleware 回落主模型；flush 节流由
+        // `AGENTSCOPE_MEMORY_FLUSH_EVERY` 控制，缺省每轮调用后都 flush（框架默认）。
         let memory_config = MemoryConfig {
+            model: memory_model,
             flush_prompt: Some(crate::sys_prompt::MEMORY_FLUSH_PROMPT.to_owned()),
             consolidation_prompt: Some(crate::sys_prompt::MEMORY_CONSOLIDATION_PROMPT.to_owned()),
+            flush_trigger: memory_flush_trigger_from(env),
             ..MemoryConfig::default()
         };
         builder = builder
@@ -2316,13 +2369,13 @@ mod tests {
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
 
         let model1 = MockModel::new(vec![]);
-        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1, &env, None).unwrap().0;
+        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1, None, &env, None).unwrap().0;
         assert!(!agent1.is_plan_mode_active(None, "s-plan"));
         agent1.enter_plan_mode(None, "s-plan").unwrap();
         assert!(agent1.is_plan_mode_active(None, "s-plan"));
 
         let model2 = MockModel::new(vec![]);
-        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2, &env, None).unwrap().0;
+        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2, None, &env, None).unwrap().0;
         assert!(
             agent2.is_plan_mode_active(None, "s-plan"),
             "plan 态应随 AgentState 持久化并在重建后恢复"
@@ -2355,12 +2408,12 @@ mod tests {
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
 
         let model1 = MockModel::new(vec![ChatResponse::from_text("第一轮回复")]);
-        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1.clone(), &env, None).unwrap().0;
+        let agent1 = assemble_agent(cwd.to_str().unwrap(), model1.clone(), None, &env, None).unwrap().0;
         let (_n1, outcome1) = run_drive_turn(agent1, "第一轮提问", None, false, None).await;
         assert_eq!(outcome1, PromptOutcome::EndTurn);
 
         let model2 = MockModel::new(vec![ChatResponse::from_text("第二轮回复")]);
-        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2.clone(), &env, None).unwrap().0;
+        let agent2 = assemble_agent(cwd.to_str().unwrap(), model2.clone(), None, &env, None).unwrap().0;
         let (_n2, outcome2) = run_drive_turn(agent2, "第二轮提问", None, false, None).await;
         assert_eq!(outcome2, PromptOutcome::EndTurn);
         let seen = model2.seen_texts(0);
@@ -2508,6 +2561,70 @@ mod tests {
     }
 
     #[test]
+    fn compaction_reads_env_with_sane_fallback() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        // 空 env：压缩器缺省，卸载目录仍锚 .oxidea/evicted。
+        let defaults = compaction_config_from(&[], "C:/proj");
+        assert_eq!(defaults.trigger_messages, 200);
+        assert_eq!(defaults.trigger_tokens, 0);
+        assert_eq!(defaults.reserved, 20_000);
+        assert!(
+            defaults
+                .evict_large_results
+                .as_ref()
+                .and_then(|c| c.dir.as_deref())
+                .is_some_and(|d| d.ends_with("evicted"))
+        );
+        // 三项都可配，键大小写不敏感、值容忍空白。
+        let tuned = compaction_config_from(
+            &env(&[
+                ("AGENTSCOPE_COMPACT_TRIGGER_MESSAGES", "600"),
+                ("agentscope_compact_trigger_tokens", " 500000 "),
+                ("AGENTSCOPE_COMPACT_RESERVED", "64000"),
+            ]),
+            "C:/proj",
+        );
+        assert_eq!((tuned.trigger_messages, tuned.trigger_tokens, tuned.reserved), (600, 500_000, 64_000));
+        // 0 条数阈值 = 关闭条数触发；非法值与 0 reserved 回落缺省。
+        let off = compaction_config_from(
+            &env(&[
+                ("AGENTSCOPE_COMPACT_TRIGGER_MESSAGES", "0"),
+                ("AGENTSCOPE_COMPACT_TRIGGER_TOKENS", "abc"),
+                ("AGENTSCOPE_COMPACT_RESERVED", "0"),
+            ]),
+            "C:/proj",
+        );
+        assert_eq!((off.trigger_messages, off.trigger_tokens, off.reserved), (0, 0, 20_000));
+    }
+
+    #[test]
+    fn memory_flush_trigger_reads_env_with_sane_fallback() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        // 缺省 / 空 / 0 / 非法值 → Always（框架缺省：每次调用后都 flush）。
+        for raw in ["", "0", "abc", "-5"] {
+            assert_eq!(
+                memory_flush_trigger_from(&env(&[("AGENTSCOPE_MEMORY_FLUSH_EVERY", raw)])),
+                FlushTrigger::Always,
+                "raw={raw:?} 应回落 Always"
+            );
+        }
+        assert_eq!(memory_flush_trigger_from(&[]), FlushTrigger::Always);
+        // 正整数秒 → Throttled；键大小写不敏感、值容忍空白；never → Never。
+        assert_eq!(
+            memory_flush_trigger_from(&env(&[("agentscope_memory_flush_every", " 300 ")])),
+            FlushTrigger::Throttled(Duration::from_secs(300))
+        );
+        assert_eq!(
+            memory_flush_trigger_from(&env(&[("AGENTSCOPE_MEMORY_FLUSH_EVERY", "Never")])),
+            FlushTrigger::Never
+        );
+    }
+
+    #[test]
     fn compact_command_matches_bare_slash_only() {
         let text = |s: &str| vec![ContentBlock::Text { text: s.into() }];
         assert!(is_compact_command(&text("/compact")));
@@ -2624,7 +2741,7 @@ mod tests {
             finish_reason: None,
         };
         let model = MockModel::new(vec![ChatResponse::from_text("完成"), tool_use]);
-        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), &env, None).unwrap().0;
+        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), None, &env, None).unwrap().0;
         let (notifications, outcome) =
             run_drive_turn(agent, "用 demo skill", None, false, None).await;
         assert_eq!(outcome, PromptOutcome::EndTurn);
@@ -2692,7 +2809,7 @@ mod tests {
         }));
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
         let model = MockModel::new(vec![ChatResponse::from_text("完成")]);
-        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), &env, None).unwrap().0;
+        let agent = assemble_agent(cwd.to_str().unwrap(), model.clone(), None, &env, None).unwrap().0;
         let (_notifications, outcome) = run_drive_turn(agent, "你好", None, false, None).await;
         assert_eq!(outcome, PromptOutcome::EndTurn);
         let first = model.seen_texts(0).join("\n");

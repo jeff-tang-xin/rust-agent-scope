@@ -17,6 +17,7 @@ import {
   formatAdvanced,
   isAuxiliary,
   DEFAULT_PROVIDER,
+  maxInputTokensOf,
   MODEL_PROVIDERS,
   newProfile,
   parseAdvanced,
@@ -28,6 +29,7 @@ import {
   setEffort,
   setField,
   setKey,
+  setMaxInputTokens,
   setReasoning,
   validateProfiles,
   withAdvanced,
@@ -131,6 +133,8 @@ export function ModelProfiles({
   const others = (i: number) => profiles.filter((_, j) => j !== i).map((p) => p.id.trim());
   const change = (i: number, field: ProfileField, value: string) =>
     commit(profiles.map((p, j) => (j === i ? setField(p, field, value, others(i)) : p)));
+  const changeMaxInputTokens = (i: number, text: string) =>
+    commit(profiles.map((p, j) => (j === i ? setMaxInputTokens(p, text) : p)));
   const changeAdvanced = (i: number, text: string) => {
     const profile = profiles[i];
     if (!profile) return;
@@ -203,6 +207,7 @@ export function ModelProfiles({
               }
               saving={saving}
               onChange={(field, value) => change(i, field, value)}
+              onMaxInputTokens={(text) => changeMaxInputTokens(i, text)}
               onToggle={(key, on) => commit(replace(profiles, i, setKey(p, key, on ? undefined : false)))}
               onReasoning={(patch) => commit(replace(profiles, i, setReasoning(p, patch)))}
               onAddEffort={() => commit(replace(profiles, i, addEffort(p)))}
@@ -269,6 +274,7 @@ function ProfileCard({
   paramsText,
   saving,
   onChange,
+  onMaxInputTokens,
   onToggle,
   onReasoning,
   onAddEffort,
@@ -289,6 +295,7 @@ function ProfileCard({
   paramsText: (row: number) => string;
   saving: boolean;
   onChange: (field: ProfileField, value: string) => void;
+  onMaxInputTokens: (text: string) => void;
   /** `on` restores the default (true); off writes `false`. */
   onToggle: (key: (typeof TOGGLES)[number]["key"], on: boolean) => void;
   onReasoning: (patch: Partial<Pick<Reasoning, "defaultEffort" | "effortParam">>) => void;
@@ -406,6 +413,18 @@ function ProfileCard({
           autoComplete="new-password"
           placeholder="sk-…"
           onChange={(e) => onChange("apiKey", e.target.value)}
+        />
+      </CardField>
+      <CardField id={`${base}-max-input-tokens`} label={<T>Context window (tokens)</T>} problems={at("maxInputTokens")}>
+        <Input
+          id={`${base}-max-input-tokens`}
+          mono
+          inputMode="numeric"
+          value={maxInputTokensOf(profile)}
+          disabled={saving}
+          invalid={at("maxInputTokens").length > 0}
+          placeholder="Adapter default"
+          onChange={(e) => onMaxInputTokens(e.target.value)}
         />
       </CardField>
       <CardField id={`${base}-capabilities`} label={<T>Capabilities</T>} problems={at("capabilities")}>
@@ -534,8 +553,8 @@ function ProfileCard({
           />
           <p className={styles.hint}>
             <T>Keys:</T> <code>apiKeyEnv</code>, <code>extraBody</code>, <code>onlyReasoning</code>,{" "}
-            <code>canDisableThinking</code>, <code>maxInputTokens</code>, <code>maxOutputTokens</code>,{" "}
-            <code>temperature</code>, <code>auxModel</code>, <code>auxiliary</code>
+            <code>canDisableThinking</code>, <code>maxOutputTokens</code>, <code>temperature</code>,{" "}
+            <code>auxModel</code>, <code>auxiliary</code>
           </p>
           {advancedProblems.length > 0 && (
             <div id={`${base}-advanced-problems`} className={styles.fieldError}>

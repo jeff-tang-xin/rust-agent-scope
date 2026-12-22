@@ -84,6 +84,10 @@ export type ProfileField = (typeof FIELDS)[number];
 const TOGGLE_KEYS = ["supportsToolCall", "supportsImages", "supportsReasoning"] as const;
 const TOGGLE_SET: ReadonlySet<string> = new Set(TOGGLE_KEYS);
 
+/** The keys the card edits with a number input; a number in the saved JSON, text in the input. */
+const NUMBER_KEYS = ["maxInputTokens"] as const;
+const NUMBER_SET: ReadonlySet<string> = new Set(NUMBER_KEYS);
+
 const EFFORT_SET: ReadonlySet<string> = new Set(["effort", "label", "params"]);
 const REASONING_SET: ReadonlySet<string> = new Set(["defaultEffort", "effortParam", "supportedEfforts"]);
 
@@ -306,6 +310,19 @@ export function setField(
   return next;
 }
 
+/** The card's text for `maxInputTokens` (the context window, in tokens): blank when unset. */
+export const maxInputTokensOf = (p: ModelProfile) => scalarText(p.maxInputTokens);
+
+/**
+ * The profile with its context window changed: blank unsets it, a positive integer is
+ * saved as a number; anything else is kept as written so the checks can point at it.
+ */
+export function setMaxInputTokens(p: ModelProfile, text: string): ModelProfile {
+  const value = text.trim();
+  if (!value) return setKey(p, "maxInputTokens", undefined);
+  return setKey(p, "maxInputTokens", /^\d+$/.test(value) && Number(value) > 0 ? Number(value) : value);
+}
+
 /** The adapter the backend builds the model with. */
 export const providerOf = (p: ModelProfile) => p.provider.trim() || DEFAULT_PROVIDER;
 /** The model name the backend sends; the id when there is none. */
@@ -317,7 +334,10 @@ export const isAuxiliary = (p: ModelProfile) => p.auxiliary === true;
 
 /** Whether `key` of the profile is edited as text: not an input's, and not a control's (a `reasoning` the levels cannot show is text). */
 const isText = (p: ModelProfile, key: string) =>
-  !FIELD_SET.has(key) && !TOGGLE_SET.has(key) && !(key === "reasoning" && isRecord(p.reasoning));
+  !FIELD_SET.has(key) &&
+  !TOGGLE_SET.has(key) &&
+  !NUMBER_SET.has(key) &&
+  !(key === "reasoning" && isRecord(p.reasoning));
 
 /** Everything the advanced text area shows and edits. */
 export function advancedOf(p: ModelProfile): Record<string, unknown> {
@@ -348,12 +368,14 @@ export function parseAdvanced(
 /** The profile with `fields` as its advanced fields. Keys of the inputs and the toggles among them are ignored: those controls win. */
 export function withAdvanced(p: ModelProfile, fields: Record<string, unknown>): ModelProfile {
   const kept = Object.fromEntries(
-    Object.entries(fields).filter(([key]) => !FIELD_SET.has(key) && !TOGGLE_SET.has(key)),
+    Object.entries(fields).filter(([key]) => !FIELD_SET.has(key) && !TOGGLE_SET.has(key) && !NUMBER_SET.has(key)),
   );
-  // The toggles' keys stay theirs, and so does a reasoning the levels edit; one they cannot
+  // The toggles' and the number inputs' keys stay theirs, and so does a reasoning the levels edit; one they cannot
   // show is text until it is an object.
   const controls = Object.fromEntries(
-    Object.entries(p).filter(([key]) => TOGGLE_SET.has(key) || (key === "reasoning" && isRecord(p.reasoning))),
+    Object.entries(p).filter(
+      ([key]) => TOGGLE_SET.has(key) || NUMBER_SET.has(key) || (key === "reasoning" && isRecord(p.reasoning)),
+    ),
   );
   return orderProfile({ ...kept, ...controls, ...Object.fromEntries(FIELDS.map((key) => [key, p[key]])) });
 }
@@ -452,7 +474,7 @@ export function removeEffort(p: ModelProfile, index: number): ModelProfile {
 
 /** A problem shown at one place of a card (`index`: the level row it is about). */
 export interface ProfileProblem {
-  field: "id" | "model" | "provider" | "capabilities" | "reasoning" | "effort" | "advanced";
+  field: "id" | "model" | "provider" | "capabilities" | "reasoning" | "effort" | "maxInputTokens" | "advanced";
   index?: number;
   /** Which input it is about: one of the level row, or the default level. */
   input?: "effort" | "params" | "defaultEffort";
@@ -515,8 +537,10 @@ function advancedProblems(p: ModelProfile, all: readonly ModelProfile[]): Profil
       out.push({ field: "capabilities", message: tx`${key} must be true or false` });
   for (const key of ["onlyReasoning", "canDisableThinking", "auxiliary"])
     if (isSet(p[key]) && typeof p[key] !== "boolean") add(tx`${key} must be true or false`);
-  for (const key of ["maxInputTokens", "maxOutputTokens"])
-    if (isSet(p[key]) && !positiveInteger(p[key])) add(tx`${key} must be a positive integer`);
+  if (isSet(p.maxInputTokens) && !positiveInteger(p.maxInputTokens))
+    out.push({ field: "maxInputTokens", message: tx`maxInputTokens must be a positive integer` });
+  if (isSet(p.maxOutputTokens) && !positiveInteger(p.maxOutputTokens))
+    add(tx`maxOutputTokens must be a positive integer`);
   if (
     isSet(p.temperature) &&
     !(typeof p.temperature === "number" && Number.isFinite(p.temperature) && p.temperature >= 0)

@@ -534,10 +534,12 @@ pub fn set_effort(handle: &ReasoningHandle, effort: Option<ReasoningEffort>) {
     *handle.write().unwrap_or_else(|e| e.into_inner()) = effort;
 }
 
-/// 装配好的模型实例 + 它的思考档位句柄。
+/// 装配好的模型实例 + 它的思考档位句柄 + 辅助模型实例（图片描述与记忆管线共用；
+/// 未配 `auxModel` 或构建失败时 `None`，调用方按「未配置辅助模型」回落主模型）。
 pub struct BuiltModel {
     pub model: Arc<dyn Model>,
     pub reasoning: ReasoningHandle,
+    pub aux: Option<Arc<dyn Model>>,
 }
 
 /// 按 profile 构建主力模型实例（对齐 studio factory 的分发模式）：能力与扩展参数经
@@ -618,8 +620,8 @@ fn build_inner(
 /// `build_model_from_profile` 按用户配置经 provider 构造 `inner`；测试直接传入替身模型。
 fn wrap_built(inner: Arc<dyn Model>, profile: &ModelProfile, aux: Option<Arc<dyn Model>>) -> BuiltModel {
     let reasoning: ReasoningHandle = Arc::new(RwLock::new(profile.default_effort()));
-    let model = ProfileModel::wrap(inner, profile, Arc::clone(&reasoning), aux);
-    BuiltModel { model, reasoning }
+    let model = ProfileModel::wrap(inner, profile, Arc::clone(&reasoning), aux.clone());
+    BuiltModel { model, reasoning, aux }
 }
 
 /// 浅合并扩展参数（后者覆盖前者同名顶层键）：profile 基础 extraBody < 当前思考档位 params

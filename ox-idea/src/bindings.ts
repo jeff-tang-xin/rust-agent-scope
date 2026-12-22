@@ -1390,6 +1390,11 @@ export const commands = {
 	/**  Test Connection: connects with `config` as edited (not necessarily saved). */
 	sshTest: (config: SshConfiguration, secret: string | null) => typedError<string, IdeError>(__TAURI_INVOKE("ssh_test", { config, secret })),
 	/**
+	 *  Settings › SSH Configurations: `Host` aliases declared in `~/.ssh/config`
+	 *  (and its `Include`d files), for the import action.
+	 */
+	sshConfigHosts: () => __TAURI_INVOKE<string[]>("ssh_config_hosts"),
+	/**
 	 *  Installed WSL distros, for the "Connect to WSL" picker. `wsl.exe` can stall while the WSL
 	 *  service starts, so the wait is bounded.
 	 */

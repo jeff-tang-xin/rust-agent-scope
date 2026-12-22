@@ -114,6 +114,23 @@ describe("ModelProfiles", () => {
     expect(area().value).toBe('{\n  "maxOutputTokens": 131072\n}');
   });
 
+  it("edits the context window in its own input, saved as a number", () => {
+    const { saved } = setup(GLM);
+    expect(input("Context window (tokens)").value).toBe("");
+    fireEvent.change(input("Context window (tokens)"), { target: { value: "1048576" } });
+    expect(saved()[0]?.maxInputTokens).toBe(1048576);
+    // 它不在高级 JSON 里：改高级字段也留得住。
+    fireEvent.change(area(), { target: { value: '{"maxOutputTokens": 4096}' } });
+    expect(saved(1)[0]).toMatchObject({ maxInputTokens: 1048576, maxOutputTokens: 4096 });
+    // 非正整数留在输入里，问题指向它自己。
+    fireEvent.change(input("Context window (tokens)"), { target: { value: "1m" } });
+    expect(saved(2)[0]?.maxInputTokens).toBe("1m");
+    expect(screen.getByText("maxInputTokens must be a positive integer")).toBeInTheDocument();
+    // 清空就不写这个键。
+    fireEvent.change(input("Context window (tokens)"), { target: { value: "" } });
+    expect(saved(3)[0]).not.toHaveProperty("maxInputTokens");
+  });
+
   it("lets a generated id follow the model until the user names it", () => {
     const { saved } = setup({ [PROFILES_ENV]: '[{"id":"glm-5-3","model":"glm-5.3"}]' });
     fireEvent.change(input("Model"), { target: { value: "GLM 5.3 Air" } });

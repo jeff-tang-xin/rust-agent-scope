@@ -189,4 +189,9 @@ impl SshManager {
     pub fn needs_secret(&self, config: &SshConfiguration) -> bool {
         config.auth == SshAuth::Password && self.secret(config).is_none()
     }
+
+    /// `Host` aliases declared in `~/.ssh/config`, for "Import from ~/.ssh/config".
+    pub fn config_host_aliases(&self) -> Vec<String> {
+        crate::target::config_host_aliases(self.files.config.as_deref())
+    }
 }

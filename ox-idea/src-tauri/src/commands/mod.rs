@@ -622,6 +622,7 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
         db::db_set_ssh_secret,
         db::db_trust_ssh_host,
         ssh::ssh_test,
+        ssh::ssh_config_hosts,
         wsl::wsl_distros,
         wsl::wsl_resolve,
         ssh::ssh_set_secret,

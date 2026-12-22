@@ -5,6 +5,7 @@ import {
   assertSaveableProfiles,
   formatAdvanced,
   listProblem,
+  maxInputTokensOf,
   modelOf,
   newProfile,
   parseAdvanced,
@@ -18,6 +19,7 @@ import {
   setEffort,
   setField,
   setKey,
+  setMaxInputTokens,
   setReasoning,
   slug,
   validateProfiles,
@@ -281,6 +283,24 @@ describe("advanced text area", () => {
     const on = setKey(profile({}), "supportsImages", false);
     expect(on).toEqual(profile({ supportsImages: false }));
     expect(setKey(on, "supportsImages", undefined)).toEqual(profile({}));
+  });
+
+  it("edits the context window as a number of its own, saved as a number", () => {
+    let p = setMaxInputTokens(profile({}), "1048576");
+    expect(p.maxInputTokens).toBe(1048576);
+    expect(maxInputTokensOf(p)).toBe("1048576");
+    // 一等控件：高级 JSON 不再列它，JSON 里写进来的也被控件赢；改别的字段不丢它。
+    expect(formatAdvanced(p)).toBe("{}");
+    expect(withAdvanced(p, { maxInputTokens: 1, temperature: 0.3 }).maxInputTokens).toBe(1048576);
+    expect(setMaxInputTokens(p, " 1000000 ").maxInputTokens).toBe(1000000);
+    // 非正整数原样留着，让校验指到它自己的输入框。
+    p = setMaxInputTokens(p, "1m");
+    expect(p.maxInputTokens).toBe("1m");
+    expect(validateProfiles([p])[0]).toEqual([
+      { field: "maxInputTokens", message: "maxInputTokens must be a positive integer" },
+    ]);
+    // 清空就不写这个键，窗口回到适配器的值。
+    expect(setMaxInputTokens(p, "  ")).not.toHaveProperty("maxInputTokens");
   });
 });
 

@@ -23,6 +23,14 @@ pub async fn ssh_test(
     ssh.test(&config, secret).await
 }
 
+/// Settings › SSH Configurations: `Host` aliases declared in `~/.ssh/config`
+/// (and its `Include`d files), for the import action.
+#[tauri::command]
+#[specta::specta]
+pub fn ssh_config_hosts(state: State<'_, AppState>) -> Vec<String> {
+    state.ssh.config_host_aliases()
+}
+
 /// Remembers the password / passphrase of configuration `id` (`None` forgets it).
 #[tauri::command]
 #[specta::specta]

@@ -24,7 +24,7 @@ import styles from "./Workflow.module.css";
 
 const AUTH: Array<SelectOption<SshAuthValid>> = [
   { value: "password", label: "Password" },
-  { value: "keyPair", label: "Key pair (OpenSSH or PuTTY)" },
+  { value: "keyPair", label: "Key pair (OpenSSH)" },
   { value: "openSsh", label: "OpenSSH config and authentication agent" },
 ];
 
@@ -310,6 +310,30 @@ function SshConfigsEditor() {
     setConfigs(rest);
     setSelected(rest[Math.min(index, rest.length - 1)]?.id ?? null);
   };
+  const [importing, setImporting] = useState(false);
+  const [importNote, setImportNote] = useState<string | null>(null);
+  /** Adds one OpenSSH-configuration entry per `Host` alias of `~/.ssh/config` not yet listed. */
+  const importHosts = async () => {
+    setImporting(true);
+    setImportNote(null);
+    try {
+      const hosts = await commands.sshConfigHosts();
+      const known = new Set(configs.filter((c) => c.auth === "openSsh").map((c) => c.host.trim()));
+      const added: SshConfigValid[] = hosts
+        .filter((host) => !known.has(host))
+        .map((host) => ({ ...DEFAULT_SSH_CONFIG, id: newRemoteId("ssh"), name: host, host, auth: "openSsh" }));
+      if (added.length === 0) {
+        setImportNote(tx("No new hosts in ~/.ssh/config."));
+        return;
+      }
+      setConfigs([...configs, ...added]);
+      setSelected(added[0]!.id);
+    } catch (e) {
+      setImportNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      setImporting(false);
+    }
+  };
 
   return (
     <div className={styles.toolsLayout}>
@@ -324,7 +348,20 @@ function SshConfigsEditor() {
             disabled={!current}
             onClick={() => current && add(current)}
           />
+          <Button
+            size="small"
+            disabled={importing || !isTauri()}
+            title="Add a configuration for each Host alias of ~/.ssh/config"
+            onClick={() => void importHosts()}
+          >
+            <T>Import from ~/.ssh/config</T>
+          </Button>
         </div>
+        {importNote && (
+          <div className={styles.note} role="status">
+            {importNote}
+          </div>
+        )}
         <div className={styles.toolList} role="listbox" aria-label={tx("SSH configurations")}>
           {configs.length === 0 && (
             <div className={clsx(styles.toolRow, styles.empty)}>
@@ -386,6 +423,7 @@ export const SSH_PAGES: PageSpec[] = [
               "Save passphrase",
               "Test Connection",
               "OpenSSH config and authentication agent",
+              "Import from ~/.ssh/config",
             ],
             component: SshConfigsEditor,
           },
