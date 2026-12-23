@@ -708,3 +708,102 @@ async fn build_registers_promised_subagent_tools() {
     agent.close();
     std::fs::remove_dir_all(&workspace).ok();
 }
+
+/// 自我观察工具（self_state / self_review）：build() 必须把它们注册进工具面，
+/// 且模型调用后真实执行——
+/// - `self_state` 返回本回合过程事实（目标来自用户消息）；
+/// - `self_review` 用**主模型**跑一次自省，结论作为工具结果回到模型自己的上下文；
+/// - 两者只读、不触发确认挂起、不拦任何后续调用（此轮模型正常走到 done）。
+#[tokio::test]
+async fn build_registers_self_state_and_self_review_tools() {
+    let workspace = temp_dir("self-tools");
+    let model = Arc::new(MockModel {
+        // pop 从尾部取：第 1 轮 self_state → 第 2 轮 self_review →
+        // 自省内部那次主模型调用 → 第 3 轮收尾文本。
+        responses: Mutex::new(vec![
+            ChatResponse::from_text("done"),
+            ChatResponse::from_text("结论：在轨\n理由：正在按计划推进。\n建议：继续。"),
+            ChatResponse {
+                content: vec![ContentBlock::ToolUse {
+                    id: "call_2".to_string(),
+                    name: "self_review".to_string(),
+                    input: json!({ "focus": "方向对吗" }),
+                    state: None,
+                    content: None,
+                }],
+                ..Default::default()
+            },
+            ChatResponse {
+                content: vec![ContentBlock::ToolUse {
+                    id: "call_1".to_string(),
+                    name: "self_state".to_string(),
+                    input: json!({}),
+                    state: None,
+                    content: None,
+                }],
+                ..Default::default()
+            },
+        ]),
+    });
+    let agent = HarnessAgentBuilder::new()
+        .name("harness-self-tools")
+        .model(model)
+        .workspace(&workspace)
+        .permission_context(
+            agentscope_core::permission::PermissionContextState::default()
+                .with_mode(agentscope_core::permission::PermissionMode::Bypass),
+        )
+        .build()
+        .unwrap();
+    let reply = agent
+        .call(RuntimeContext::new(), Msg::user("user", "修 login bug"))
+        .await
+        .unwrap();
+    assert_eq!(reply.text(), "done");
+    let state = agent
+        .delegate()
+        .state_for(None, "harness-self-tools")
+        .unwrap()
+        .expect("state should exist");
+    let mut self_state_result = String::new();
+    let mut self_review_result = String::new();
+    for msg in &state.context {
+        for block in &msg.content {
+            if let ContentBlock::ToolResult { name, output, .. } = block {
+                let mut text = String::new();
+                for ob in output {
+                    if let ContentBlock::Text { text: t } = ob {
+                        text.push_str(t);
+                    }
+                }
+                match name.as_str() {
+                    "self_state" => self_state_result.push_str(&text),
+                    "self_review" => self_review_result.push_str(&text),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        self_state_result.contains("修 login bug"),
+        "self_state 应返回本回合目标: {self_state_result}"
+    );
+    assert!(
+        self_state_result.contains("最近写操作：本回合还没有"),
+        "self_state 自身是只读调用，不得被算成写操作: {self_state_result}"
+    );
+    assert!(
+        !self_state_result.contains("tool not registered"),
+        "self_state 应已注册: {self_state_result}"
+    );
+    assert!(
+        self_review_result.contains("自省批注") && self_review_result.contains("结论：在轨"),
+        "self_review 应把主模型的回顾结论作为工具结果回灌: {self_review_result}"
+    );
+    assert!(
+        !self_review_result.contains("tool not registered"),
+        "self_review 应已注册: {self_review_result}"
+    );
+    agent.close();
+    std::fs::remove_dir_all(&workspace).ok();
+}

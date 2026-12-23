@@ -36,7 +36,10 @@ use crate::compaction::{compact_in_state, CompactionConfig, ConversationCompacto
 use agentscope_core::agent::IterationHook;
 use crate::memory::MemoryFlushManager;
 use crate::plan::{PlanModeManager, PlanModeMiddleware};
-use crate::tools::{PlanExitTool, PlanWriteTool, UpdatePlanTool};
+use crate::tools::{
+    DEFAULT_MAX_ITERS, PlanExitTool, PlanWriteTool, ProcessFactsMiddleware, SelfReviewTool,
+    SelfStateConfig, SelfStateTool, UpdatePlanTool,
+};
 use crate::subagent::{
     AgentSpecLoader, DefaultAgentManager, SubagentDeclaration, SubagentEntry,
     SubagentFactory, WorkspaceMode,
@@ -782,6 +785,18 @@ impl HarnessAgentBuilder {
                 }
             }
         }
+        // `self_state` 展示的自动压缩阈值：与 compaction 的生效口径一致
+        // （trigger_tokens > 0 用显式值；否则按模型窗口 − reserved 动态；窗口未知回落兜底）。
+        let self_state_trigger = compaction_config.as_ref().map(|config| {
+            (
+                SelfStateConfig::compaction_trigger(
+                    compaction_window,
+                    config.trigger_tokens,
+                    config.reserved,
+                ),
+                config.trigger_messages,
+            )
+        });
         let compaction_runtime = match compaction_config {
             Some(config) => {
                 let flush = Arc::new(MemoryFlushManager::new(
@@ -839,6 +854,37 @@ impl HarnessAgentBuilder {
             }
             None => None,
         };
+
+        // 6.5) 自我观察（`self_state` 镜子 + `self_review` 自省 + 每步过程事实注入）：
+        //      判断权留给模型——不设自动触发阈值（大任务本来就必须多步骤）、不做
+        //      硬拦截、不改主 system prompt；自省用主模型、结论只作为工具结果回到
+        //      模型自己的上下文。ProcessFactsMiddleware 每步 reasoning 前注入一行
+        //      累计过程事实（针对「多回合累计几十次调用、每批 5-15 个、单步看不到
+        //      累计量」的形状），只改写请求副本不进历史。注册在子代理工厂创建之后：
+        //      子代理不带这些（不给子代理增加额外模型调用）。
+        let process_facts_middleware;
+        {
+            let ro_toolkit = toolkit.copy();
+            let is_read_only: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |name| {
+                // 快照取在注册之前：这两个工具本身即只读，显式认领，避免被算成写操作。
+                if name == SelfStateTool::NAME || name == SelfReviewTool::NAME {
+                    return true;
+                }
+                ro_toolkit.get(name).map(|t| t.is_read_only()).unwrap_or(false)
+            });
+            let (compact_trigger_tokens, compact_trigger_messages) =
+                self_state_trigger.unwrap_or((0, 0));
+            let config = SelfStateConfig {
+                max_iters: self.max_iters.unwrap_or(DEFAULT_MAX_ITERS),
+                context_window: compaction_window,
+                compact_trigger_tokens,
+                compact_trigger_messages,
+                is_read_only,
+            };
+            toolkit.register(Arc::new(SelfStateTool::new(config.clone())));
+            toolkit.register(Arc::new(SelfReviewTool::new(Arc::clone(&model), config.clone())));
+            process_facts_middleware = Arc::new(ProcessFactsMiddleware::new(config));
+        }
 
         // 7) delegate ReActAgent
         let mut builder = ReActAgent::builder()
@@ -899,6 +945,8 @@ impl HarnessAgentBuilder {
         if let Some(middleware) = &plan_middleware {
             builder = builder.middleware(middleware.clone());
         }
+        // 每步过程事实（镜子）：主 agent 独有，子代理不带。
+        builder = builder.middleware(process_facts_middleware);
         if let Some(hook) = iteration_hook {
             builder = builder.iteration_hook(hook);
         }

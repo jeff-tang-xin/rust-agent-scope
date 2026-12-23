@@ -48,7 +48,7 @@ mod slots;
 mod stream;
 mod tools;
 
-pub use builder::ReActAgentBuilder;
+pub use builder::{DEFAULT_ACTING_BATCH_CHECKPOINT, ReActAgentBuilder};
 use slots::SlotEntry;
 
 /// Agent 抽象：统一执行入口（对应 Java 版统一的 `call()` / `streamEvents()`）。
@@ -150,6 +150,8 @@ pub struct ReActAgent {
     /// `RequireApproval` 降级为带说明的 `Deny`，不挂起等确认。
     no_permission_prompts: bool,
     max_iters: usize,
+    /// 大批次检查点步长（见 [`ReActAgentBuilder::acting_batch_checkpoint`]；0 = 关闭）。
+    acting_batch_checkpoint: usize,
     /// 迭代边界异步钩子（见 [`IterationHook`]；None = 无）。
     iteration_hook: Option<IterationHook>,
     /// 是否启用孤儿工具调用自动补齐（对应 Java `enablePendingToolRecovery`）。
@@ -191,6 +193,7 @@ impl ReActAgent {
             permission_context: None,
             no_permission_prompts: false,
             max_iters: 10,
+            acting_batch_checkpoint: DEFAULT_ACTING_BATCH_CHECKPOINT,
             iteration_hook: None,
             enable_pending_tool_recovery: false,
         }

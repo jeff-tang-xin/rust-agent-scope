@@ -2047,3 +2047,301 @@ async fn model_failure_emits_error_event() {
     task.await.unwrap();
     assert!(saw_error, "模型失败必须发出 Error 事件");
 }
+
+/// 大批次检查点：单条消息发起超过步长的调用时，只执行前 N 个，其余写入
+/// 「未执行」占位结果并注入一条合成事实快照；下一轮由模型自行决定。
+#[tokio::test]
+async fn large_batch_splits_at_checkpoint_and_defers_rest() {
+    let mut toolkit = Toolkit::new();
+    toolkit.register(Arc::new(AddTool));
+    let tool_use = |id: &str, a: f64, b: f64| ContentBlock::ToolUse {
+        id: id.to_string(),
+        name: "add".to_string(),
+        input: json!({"a": a, "b": b}),
+        state: None,
+        content: None,
+    };
+    let agent = ReActAgent::builder()
+        .name("assistant")
+        .permission(Arc::new(crate::permission::AllowAll))
+        .toolkit(toolkit)
+        .model(Arc::new(MockModel {
+            // 后进先出：第二轮为最终回复，第一轮为 3 个调用
+            responses: Mutex::new(vec![
+                crate::model::ChatResponse::from_text("done"),
+                crate::model::ChatResponse {
+                    content: vec![
+                        tool_use("call_1", 1.0, 1.0),
+                        tool_use("call_2", 2.0, 2.0),
+                        tool_use("call_3", 3.0, 3.0),
+                    ],
+                    ..Default::default()
+                },
+            ]),
+        }))
+        .memory(Arc::new(InMemoryMemory::new()))
+        .acting_batch_checkpoint(2)
+        .max_iters(5)
+        .build()
+        .unwrap();
+
+    agent.call(Msg::user("user", "算三组数")).await.unwrap();
+
+    let results: Vec<(String, ToolResultState)> = history(&agent)
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { id, state, .. } => Some((id.clone(), *state)),
+            _ => None,
+        })
+        .collect();
+    // 前两个真实执行（成功），第三个是占位（「未执行」，错误态）
+    assert_eq!(
+        results,
+        vec![
+            ("call_1".to_string(), ToolResultState::Success),
+            ("call_2".to_string(), ToolResultState::Success),
+            ("call_3".to_string(), ToolResultState::Error),
+        ]
+    );
+    let context = history(&agent);
+    let note = context
+        .iter()
+        .find(|msg| {
+            msg.metadata
+                .as_ref()
+                .and_then(|m| m.as_object())
+                .map(|o| {
+                    o.get(crate::message::metadata_keys::REMINDER_KIND).and_then(Value::as_str)
+                        == Some("batch_checkpoint")
+                })
+                .unwrap_or(false)
+        })
+        .expect("应存在批次检查点快照");
+    let text = note.text();
+    assert!(text.contains("3 个工具调用"), "{text}");
+    assert!(text.contains("1 个未执行"), "{text}");
+    assert!(
+        note.metadata
+            .as_ref()
+            .and_then(|m| m.as_object())
+            .and_then(|o| o.get(crate::message::metadata_keys::SYNTHETIC))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "快照必须是合成消息: {:?}",
+        note.metadata
+    );
+    // 占位结果明确说明未执行
+    let placeholder = history(&agent)
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { id, output, .. } if id == "call_3" => Some(
+                output
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(""),
+            ),
+            _ => None,
+        })
+        .find(|t| !t.is_empty())
+        .expect("call_3 应有占位结果");
+    assert!(placeholder.contains("未执行"), "{placeholder}");
+}
+
+/// 批次不超步长：全部执行，不注入快照（既有行为不变）。
+#[tokio::test]
+async fn batch_within_checkpoint_executes_all_without_note() {
+    let mut toolkit = Toolkit::new();
+    toolkit.register(Arc::new(AddTool));
+    let tool_use = |id: &str| ContentBlock::ToolUse {
+        id: id.to_string(),
+        name: "add".to_string(),
+        input: json!({"a": 1.0, "b": 1.0}),
+        state: None,
+        content: None,
+    };
+    let agent = ReActAgent::builder()
+        .name("assistant")
+        .permission(Arc::new(crate::permission::AllowAll))
+        .toolkit(toolkit)
+        .model(Arc::new(MockModel {
+            responses: Mutex::new(vec![
+                crate::model::ChatResponse::from_text("done"),
+                crate::model::ChatResponse {
+                    content: vec![tool_use("call_1"), tool_use("call_2")],
+                    ..Default::default()
+                },
+            ]),
+        }))
+        .memory(Arc::new(InMemoryMemory::new()))
+        .max_iters(5)
+        .build()
+        .unwrap();
+
+    agent.call(Msg::user("user", "算两组数")).await.unwrap();
+
+    let results: Vec<(String, ToolResultState)> = history(&agent)
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { id, state, .. } => Some((id.clone(), *state)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        vec![
+            ("call_1".to_string(), ToolResultState::Success),
+            ("call_2".to_string(), ToolResultState::Success),
+        ]
+    );
+    assert!(
+        !history(&agent).iter().any(|msg| {
+            msg.metadata
+                .as_ref()
+                .and_then(|m| m.as_object())
+                .map(|o| o.contains_key(crate::message::metadata_keys::REMINDER_KIND))
+                .unwrap_or(false)
+        }),
+        "步长内不注入检查点快照"
+    );
+}
+
+/// 步长为 0：关闭检查点，大批次照旧全执行。
+#[tokio::test]
+async fn checkpoint_zero_disables_splitting() {
+    let mut toolkit = Toolkit::new();
+    toolkit.register(Arc::new(AddTool));
+    let tool_use = |id: &str| ContentBlock::ToolUse {
+        id: id.to_string(),
+        name: "add".to_string(),
+        input: json!({"a": 1.0, "b": 1.0}),
+        state: None,
+        content: None,
+    };
+    let agent = ReActAgent::builder()
+        .name("assistant")
+        .permission(Arc::new(crate::permission::AllowAll))
+        .toolkit(toolkit)
+        .model(Arc::new(MockModel {
+            responses: Mutex::new(vec![
+                crate::model::ChatResponse::from_text("done"),
+                crate::model::ChatResponse {
+                    content: vec![tool_use("call_1"), tool_use("call_2"), tool_use("call_3")],
+                    ..Default::default()
+                },
+            ]),
+        }))
+        .memory(Arc::new(InMemoryMemory::new()))
+        .acting_batch_checkpoint(0)
+        .max_iters(5)
+        .build()
+        .unwrap();
+
+    agent.call(Msg::user("user", "算三组数")).await.unwrap();
+
+    let results: Vec<ToolResultState> = history(&agent)
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        vec![
+            ToolResultState::Success,
+            ToolResultState::Success,
+            ToolResultState::Success,
+        ]
+    );
+    assert!(
+        !history(&agent).iter().any(|msg| {
+            msg.metadata
+                .as_ref()
+                .and_then(|m| m.as_object())
+                .map(|o| o.contains_key(crate::message::metadata_keys::REMINDER_KIND))
+                .unwrap_or(false)
+        }),
+        "关闭检查点时不注入快照"
+    );
+}
+
+/// 每回合只拆一次：模型看过快照后重新发起的大批次全量执行，不再注入第二张快照。
+#[tokio::test]
+async fn batch_checkpoint_splits_once_per_turn() {
+    let mut toolkit = Toolkit::new();
+    toolkit.register(Arc::new(AddTool));
+    let tool_use = |id: &str| ContentBlock::ToolUse {
+        id: id.to_string(),
+        name: "add".to_string(),
+        input: json!({"a": 1.0, "b": 1.0}),
+        state: None,
+        content: None,
+    };
+    let agent = ReActAgent::builder()
+        .name("assistant")
+        .permission(Arc::new(crate::permission::AllowAll))
+        .toolkit(toolkit)
+        .model(Arc::new(MockModel {
+            // 后进先出：第一轮 3 个调用（拆批），第二轮重发 3 个（不拆），第三轮收尾。
+            responses: Mutex::new(vec![
+                crate::model::ChatResponse::from_text("done"),
+                crate::model::ChatResponse {
+                    content: vec![tool_use("call_4"), tool_use("call_5"), tool_use("call_6")],
+                    ..Default::default()
+                },
+                crate::model::ChatResponse {
+                    content: vec![tool_use("call_1"), tool_use("call_2"), tool_use("call_3")],
+                    ..Default::default()
+                },
+            ]),
+        }))
+        .memory(Arc::new(InMemoryMemory::new()))
+        .acting_batch_checkpoint(2)
+        .max_iters(5)
+        .build()
+        .unwrap();
+
+    agent.call(Msg::user("user", "算多组数")).await.unwrap();
+
+    let context = history(&agent);
+    let notes = context
+        .iter()
+        .filter(|msg| {
+            msg.metadata
+                .as_ref()
+                .and_then(|m| m.as_object())
+                .and_then(|o| o.get(crate::message::metadata_keys::REMINDER_KIND))
+                .and_then(Value::as_str)
+                == Some("batch_checkpoint")
+        })
+        .count();
+    assert_eq!(notes, 1, "每回合最多注入一张快照");
+    // 结果序列：第一批前 2 个真实执行，call_3 占位（Error），重发批全量执行。
+    let states: Vec<ToolResultState> = context
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            ToolResultState::Success,
+            ToolResultState::Success,
+            ToolResultState::Error,
+            ToolResultState::Success,
+            ToolResultState::Success,
+            ToolResultState::Success,
+        ]
+    );
+}

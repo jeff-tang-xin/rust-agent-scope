@@ -1,6 +1,14 @@
 //! [`ReActAgent`] 的构建器：字段校验、默认值与 `build()` 组装集中在这里。
 
 use super::*;
+
+/// 大批次检查点的默认步长：单条 assistant 消息里的工具调用数超过该值时，
+/// 只执行前 N 个，其余以「未执行」占位结果收尾并注入一条框架事实快照
+/// （见 [`ReActAgentBuilder::acting_batch_checkpoint`]）。兜底用：每步的累计
+/// 过程事实由中间件逐轮注入（正常形状的多回合小批不在此拦截），这里只挡
+/// 真正的异常大批次，且每回合最多拆一次。
+pub const DEFAULT_ACTING_BATCH_CHECKPOINT: usize = 20;
+
 /// [`ReActAgent`] 构建器。
 pub struct ReActAgentBuilder {
     pub(super) name: String,
@@ -19,6 +27,8 @@ pub struct ReActAgentBuilder {
     pub(super) permission_context: Option<PermissionContextState>,
     pub(super) no_permission_prompts: bool,
     pub(super) max_iters: usize,
+    /// 大批次检查点步长（见 [`ReActAgentBuilder::acting_batch_checkpoint`]）。
+    pub(super) acting_batch_checkpoint: usize,
     pub(super) iteration_hook: Option<IterationHook>,
     pub(super) enable_pending_tool_recovery: bool,
 }
@@ -135,6 +145,19 @@ impl ReActAgentBuilder {
         self
     }
 
+    /// 大批次检查点步长（默认 [`DEFAULT_ACTING_BATCH_CHECKPOINT`]，0 = 关闭）。
+    ///
+    /// 模型在一条 assistant 消息里发起的调用数超过步长时，只执行前 N 个，其余
+    /// 调用本轮不执行（历史里写入「未执行」占位结果，保证 tool_use/result
+    /// 配对协议合法），随后注入一条合成的事实快照。下一轮 reasoning 模型会看
+    /// 到它：要继续就重新发起剩余调用，想调整方向就直接做别的。这是框架递给
+    /// 模型的「中途镜子」（自省时机），不是调用上限——没有任何调用被拒绝或
+    /// 丢弃，判断权始终在模型。
+    pub fn acting_batch_checkpoint(mut self, size: usize) -> Self {
+        self.acting_batch_checkpoint = size;
+        self
+    }
+
     /// 启用孤儿工具调用自动补齐（对应 Java `enablePendingToolRecovery`）。
     ///
     /// 开启后，agent 在每轮推理前检查历史：若最后一条 assistant 消息里有工具
@@ -182,6 +205,7 @@ impl ReActAgentBuilder {
             permission_context: self.permission_context,
             no_permission_prompts: self.no_permission_prompts,
             max_iters: self.max_iters,
+            acting_batch_checkpoint: self.acting_batch_checkpoint,
             iteration_hook: self.iteration_hook,
             enable_pending_tool_recovery: self.enable_pending_tool_recovery,
         })

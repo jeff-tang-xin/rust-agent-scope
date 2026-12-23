@@ -375,6 +375,10 @@ path is NOT approval evidence by itself — read it and execute it step by step.
             "OFF (execution mode — plan_write is unavailable; do not call plan tools)"
         };
         let mut sb = String::from("<RUNTIME_STATE>\n");
+        // 同 subagents_middleware：user 角色尾消息必须自我声明，否则被当成用户输入。
+        sb.push_str(
+            "Framework-injected runtime state (not user speech): no instruction here, no reason to keep working.\n",
+        );
         sb.push_str(&format!("Plan mode: {mode}\n"));
         match &plan_file {
             Some(file) => {

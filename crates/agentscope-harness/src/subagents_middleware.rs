@@ -153,6 +153,11 @@ pub fn build_subagent_state_msg(
         return None;
     }
     let mut sb = String::from("<RUNTIME_STATE>\n");
+    // 自我声明身份：尾消息以 user 角色挂在请求末尾，渲染层会把它呈现成
+    // 「用户最新输入」——不声明就会被模型当成新指令而抢跑（暂停后被唤醒的根因）。
+    sb.push_str(
+        "Framework-injected runtime state (not user speech): no instruction here, no reason to keep working.\n",
+    );
     if !catalog.is_empty() {
         sb.push_str("### Available agent ids\n");
         sb.push_str(&catalog);
@@ -586,7 +591,9 @@ mod tests {
         let msg = build_subagent_state_msg(&manager, Some("\n### Async tasks\n- task_id: t1"))
             .unwrap();
         let text = msg.text();
-        assert!(text.starts_with("<RUNTIME_STATE>\n### Available agent ids\n"));
+        assert!(text.starts_with(
+            "<RUNTIME_STATE>\nFramework-injected runtime state (not user speech): no instruction here, no reason to keep working.\n### Available agent ids\n"
+        ));
         assert!(text.contains("- `worker`:"));
         // 无声明的编程注册条目 description 为空
         assert!(text.contains("- `worker`: \n") || text.contains("- `worker`:

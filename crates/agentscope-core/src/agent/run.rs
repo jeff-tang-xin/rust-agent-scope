@@ -463,7 +463,14 @@ impl ReActAgent {
         Ok(Msg::assistant(&self.name, content))
     }
 
-    /// 一轮 acting：中间件改写待执行的工具调用后逐个执行，结果写回状态。
+    /// 一轮 acting：中间件改写待执行的工具调用后逐个���行，结果写回状态。
+    ///
+    /// 大批次检查点（`acting_batch_checkpoint`，0 = 关闭）：单条 assistant 消息
+    /// 发起的调用数超过步长时，只执行前 N 个；其余调用本轮不执行，以「未执行」
+    /// 占位结果收尾（保持 tool_use/result 配对合法），并注入一条框架事实快照。
+    /// 每回合最多拆批一次：模型看过快照后重新发起的调用是明确决定，全量执行。
+    /// 模型在下一轮 reasoning 看到快照后自行决定是否重新发起剩余调用——这是
+    /// 自省时机（框架在批次中间递镜子），不是调用上限：没有调用被拒绝或丢弃。
     pub(super) async fn acting(&self, ctx: &RunContext, assistant: &Msg) -> Result<bool> {
         let tool_calls: Vec<ToolCallSpec> = assistant
             .tool_uses()
@@ -508,10 +515,30 @@ impl ReActAgent {
                 None => false,
             }
         };
+        // 大批次检查点（自省时机，每回合最多一次）：单条消息发起的调用数超过
+        // 步长且本回合尚未拆过批时，只执行前 N 个；其余调用本轮不执行、以
+        // 「未执行」占位结果收尾（见方法文档）。模型看过快照后的重发是它看完
+        // 事实后的明确决定——全量执行，不再拆。
+        let checkpoint = self.acting_batch_checkpoint;
+        let batch_total = input.tool_calls.len();
+        let checkpoint_used = {
+            let state = ctx.state.lock().unwrap_or_else(|error| error.into_inner());
+            turn_has_batch_checkpoint(&state.context)
+        };
+        let should_split = checkpoint > 0 && batch_total > checkpoint && !checkpoint_used;
+        let (execute_now, deferred) = if should_split {
+            let mut now = input.tool_calls;
+            let deferred = now.split_off(checkpoint);
+            (now, deferred)
+        } else {
+            (input.tool_calls, Vec::new())
+        };
+        let executed_names: Vec<String> =
+            execute_now.iter().map(|call| call.name.clone()).collect();
         // 批量预裁决（对齐 Java `evaluatePermissions`）：RequireApproval 的调用
         // 标 ASKING 挂起、不执行；其余按裁决执行。
         let mut asking: Vec<ContentBlock> = Vec::new();
-        for call in input.tool_calls {
+        for call in execute_now {
             let decision = self.decide_permission(ctx, &call.name, &call.input).await;
             if matches!(decision, PermissionDecision::RequireApproval) {
                 self.mark_tool_call_state(ctx, &call.id, ToolCallState::Asking)?;
@@ -527,9 +554,16 @@ impl ReActAgent {
             self.execute_tool(ctx, &call.id, &call.name, &call.input, decision, repeated_calls)
                 .await?;
         }
+        if !deferred.is_empty() {
+            // 占位结果必须先于任何返回路径写回：协议要求每个 tool_use 都有
+            // 配对结果，否则下一轮模型请求直接 400。
+            self.defer_batch_checkpoint_calls(ctx, &deferred).await?;
+        }
         if !asking.is_empty() {
             // 权限 HITL：挂起等待用户确认（对齐 Java `RequireUserConfirmEvent`）；
             // 确认结果经 metadata `CONFIRM_RESULTS` 随下一次 call 传入。
+            // 确认挂起时不注入检查点快照（占位结果自带说明），避免两种
+            // 「暂停」混在一起。
             ctx.emit(AgentEventKind::RequireUserConfirm {
                 reply_id: ctx.reply_id.clone(),
                 tool_calls: asking,
@@ -537,6 +571,170 @@ impl ReActAgent {
             .await;
             return Ok(true);
         }
+        if !deferred.is_empty() {
+            ctx.push(self.render_batch_checkpoint_note(
+                ctx,
+                batch_total,
+                &executed_names,
+                &deferred,
+            ));
+        }
         Ok(false)
     }
+
+    /// 为检查点未执行的调用写入占位结果并结算前端事件（不留悬挂的 started）。
+    async fn defer_batch_checkpoint_calls(
+        &self,
+        ctx: &RunContext,
+        deferred: &[ToolCallSpec],
+    ) -> Result<()> {
+        for call in deferred {
+            ctx.emit(AgentEventKind::ToolResultStart {
+                reply_id: ctx.reply_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_call_name: call.name.clone(),
+            })
+            .await;
+            ctx.emit(AgentEventKind::ToolResultTextDelta {
+                reply_id: ctx.reply_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_call_name: call.name.clone(),
+                delta: DEFERRED_TOOL_RESULT_TEXT.to_string(),
+            })
+            .await;
+            ctx.emit(AgentEventKind::ToolResultEnd {
+                reply_id: ctx.reply_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_call_name: call.name.clone(),
+                state: crate::message::ToolResultState::Error,
+            })
+            .await;
+            ctx.push(Msg::new(
+                Role::Tool,
+                &self.name,
+                vec![ContentBlock::ToolResult {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: vec![ContentBlock::Text {
+                        text: DEFERRED_TOOL_RESULT_TEXT.to_string(),
+                    }],
+                    state: crate::message::ToolResultState::Error,
+                    execution_details: None,
+                }],
+            ));
+        }
+        Ok(())
+    }
+
+    /// 批次检查点的事实快照（合成消息）：只陈述发生了什么，不下结论、
+    /// 不下指令——怎么继续由模型自己决定。
+    fn render_batch_checkpoint_note(
+        &self,
+        ctx: &RunContext,
+        batch_total: usize,
+        executed_names: &[String],
+        deferred: &[ToolCallSpec],
+    ) -> Msg {
+        let executed = batch_total - deferred.len();
+        // 只读与否来自工具自身声明；不在工具集里的名字按写操作保守标注。
+        let describe = |name: &str| {
+            let write = !self
+                .toolkit
+                .get(name)
+                .map(|tool| tool.is_read_only())
+                .unwrap_or(false);
+            if write {
+                format!("{name}（写）")
+            } else {
+                name.to_string()
+            }
+        };
+        let executed_list = executed_names
+            .iter()
+            .map(|name| describe(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let deferred_names: Vec<String> =
+            deferred.iter().map(|call| describe(&call.name)).collect();
+        let deferred_list = if deferred_names.len() <= 12 {
+            deferred_names.join(", ")
+        } else {
+            format!(
+                "{}, …（共 {} 个）",
+                deferred_names[..12].join(", "),
+                deferred_names.len()
+            )
+        };
+        let turn_total = {
+            let state = ctx.state.lock().unwrap_or_else(|error| error.into_inner());
+            count_tool_results_this_turn(&state.context)
+        };
+        let mut text = String::new();
+        text.push_str("[批次检查点 · 框架注入的事实快照]\n");
+        text.push_str("这不是用户新消息，也不是新指令——是运行时在大批次中间递给你的镜子。\n");
+        text.push_str(&format!(
+            "本步你一次性发起了 {batch_total} 个工具调用；前 {executed} 个已执行：{executed_list}。\n"
+        ));
+        text.push_str(&format!(
+            "其余 {} 个未执行（历史里是占位结果，没有真实输出和副作用）：{deferred_list}。\n",
+            deferred.len()
+        ));
+        text.push_str(&format!("本回合至今已写回 {turn_total} 个工具结果。\n"));
+        text.push_str(
+            "怎么继续由你决定：要执行剩余的就重新发起这些调用；看完结果想调整方向就直接做别的，\
+             不必为了「发起了就要执行完」而继续。",
+        );
+        let mut note = Msg::user("system", text).with_metadata(serde_json::json!({
+            (crate::message::metadata_keys::SYNTHETIC): true,
+            (crate::message::metadata_keys::REMINDER_KIND): BATCH_CHECKPOINT_REMINDER_KIND,
+        }));
+        note.id = "agentscope:batch_checkpoint".to_string();
+        note
+    }
+}
+
+/// 未执行调用的占位结果文本：协议要求每个 tool_use 都有配对结果；这里明确
+/// 告诉模型「没有执行、没有副作用」，避免被误读成工具失败。
+const DEFERRED_TOOL_RESULT_TEXT: &str = "未执行（not executed）：本步发起的工具调用数超过批次检查点，运行时暂停了这批调用；这个调用没有执行，没有产生任何输出或副作用。要执行它请重新发起。";
+
+/// 批次检查点快照的 reminder 类别（合成消息标记，压缩与持久化层可据此识别）。
+const BATCH_CHECKPOINT_REMINDER_KIND: &str = "batch_checkpoint";
+
+/// 本回合的消息切片（自最近一条真实用户消息起）。合成消息（框架注入）不算
+/// 「真实用户消息」，不会截断回合。
+fn this_turn(context: &[Msg]) -> &[Msg] {
+    let is_synthetic = |msg: &Msg| {
+        msg.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.as_object())
+            .and_then(|object| object.get(crate::message::metadata_keys::SYNTHETIC))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let start = context
+        .iter()
+        .rposition(|msg| msg.role == Role::User && !is_synthetic(msg))
+        .unwrap_or(0);
+    &context[start..]
+}
+
+/// 统计本回合已写回历史的工具结果数。
+fn count_tool_results_this_turn(context: &[Msg]) -> usize {
+    this_turn(context)
+        .iter()
+        .filter(|msg| msg.role == Role::Tool)
+        .count()
+}
+
+/// 本回合是否已经注入过批次检查点快照（每回合最多拆批一次：模型看过快照后
+/// 的重发是明确决定，全量执行）。
+fn turn_has_batch_checkpoint(context: &[Msg]) -> bool {
+    this_turn(context).iter().any(|msg| {
+        msg.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.as_object())
+            .and_then(|object| object.get(crate::message::metadata_keys::REMINDER_KIND))
+            .and_then(Value::as_str)
+            == Some(BATCH_CHECKPOINT_REMINDER_KIND)
+    })
 }
