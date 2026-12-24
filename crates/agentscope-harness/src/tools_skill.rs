@@ -706,7 +706,10 @@ impl Tool for SkillManageTool {
         "Author, edit, patch, and archive procedural skills in the agent's workspace. Use this \
          when you discover a reusable approach to a task type that future calls should be able \
          to apply directly without rediscovery.\n\nSix actions (pass via 'action' parameter):\n  \
-         - create      : write a new SKILL.md (frontmatter must include name + description)\n  \
+         - create      : write a new SKILL.md (frontmatter must include name + description; \
+         make the description's first sentence say when to use it and put key use cases first — \
+         retrieval matches on the beginning, and descriptions over the cap (default 512, \
+         AGENTSCOPE_SKILL_DESC_MAX_CHARS) are clipped)\n  \
          - edit        : full-rewrite the SKILL.md of an existing skill\n  - patch       : \
          exact-string find-and-replace in SKILL.md or a support file\n  - write_file  : \
          add/overwrite references/, templates/, scripts/, or assets/ file\n  - remove_file : \

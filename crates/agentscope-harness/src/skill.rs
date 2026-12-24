@@ -357,6 +357,33 @@ pub fn builtin_skill_summaries() -> Vec<(String, String, String)> {
 /// 模式时加载，模式为空表示任意模式。同名时外置优先，与 `load_skill` 工具的
 /// 「仓库优先、内置兜底」检索顺序一致。
 ///
+/// L1 清单单条 description 的字符上限（常驻元数据的预算——超长描述挤占上下文
+/// 且稀释命中信号，对齐 Claude Code 的 per-entry cap 思路）。截断处追加 `…`；
+/// 检索按开头匹配，关键用例应写在最前。
+/// 可用环境变量 `AGENTSCOPE_SKILL_DESC_MAX_CHARS` 覆盖（正整数；非法值回落本默认值）。
+pub const SKILL_DESC_MAX_CHARS: usize = 512;
+
+/// 解析 L1 描述上限的 env 覆盖值：缺省/空/非法/非正整数回落 [`SKILL_DESC_MAX_CHARS`]。
+/// 抽成纯函数便于测试；env 读取在 [`effective_max_desc_chars`]。
+fn resolve_max_desc_chars(env: Option<&str>) -> usize {
+    env.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(SKILL_DESC_MAX_CHARS)
+}
+
+fn effective_max_desc_chars() -> usize {
+    resolve_max_desc_chars(std::env::var("AGENTSCOPE_SKILL_DESC_MAX_CHARS").ok().as_deref())
+}
+
+/// 超预算的 description 截断到 `max` 并追加 `…`；其余原样。
+fn clip_description(d: &str, max: usize) -> String {
+    if d.chars().count() <= max {
+        return d.to_owned();
+    }
+    let clipped: String = d.chars().take(max).collect();
+    format!("{clipped}…")
+}
+
 /// 宿主只需扫描自己的技能根并传入清单；渐进披露、冲突裁决、安装/创建引导
 /// 与内置分组都是框架统一行为。同名时外置优先，与 `load_skill` 工具的
 /// 「仓库优先、内置兜底」检索顺序一致。
@@ -364,6 +391,7 @@ pub fn skill_section_markdown(
     external: &[(String, String)],
     manage_available: bool,
 ) -> String {
+    let max_desc = effective_max_desc_chars();
     let builtin_section = {
         let builtins = builtin_skill_summaries();
         if builtins.is_empty() {
@@ -373,9 +401,9 @@ pub fn skill_section_markdown(
                 .iter()
                 .map(|(n, d, m)| {
                     if m.is_empty() {
-                        format!("  - {n}: {d}\n")
+                        format!("  - {n}: {}\n", clip_description(d, max_desc))
                     } else {
-                        format!("  - {n} [{m} 模式]: {d}\n")
+                        format!("  - {n} [{m} 模式]: {}\n", clip_description(d, max_desc))
                     }
                 })
                 .collect();
@@ -403,9 +431,10 @@ pub fn skill_section_markdown(
     // L1 清单恒为 name: description——description 是模型判断「何时该加载」的唯一索引，
     // 只列名字等于掐掉命中信号（对齐 Claude Code：元数据常驻，正文渐进披露）。清单变长
     // 的 token 成本是命中率的必要代价；description 本身应保持一句话（做什么 + 何时用）。
+    // 超过 SKILL_DESC_MAX_CHARS 的描述被截断并追加 `…`——关键用例写最前才不会被截掉。
     let list = external
         .iter()
-        .map(|(n, d)| format!("  - {n}: {d}\n"))
+        .map(|(n, d)| format!("  - {n}: {}\n", clip_description(d, max_desc)))
         .collect::<String>();
     let list_note = format!("已安装的 skill（{} 个，name: description，按与当前项目技术栈的相关性降序）：\n", external.len());
     let disclosure = "- 渐进披露：上面只是元数据，排前的更可能与当前任务相关——可直接加载最前的，\
@@ -417,7 +446,8 @@ pub fn skill_section_markdown(
         skill_manage create 写入（自动安全扫描，危险内容会被拒绝）→ 汇报安装位置与生效方式。\
         安装只落项目级 .claude/skills/（跟项目走）；用户级 ~/.claude/skills 只读，仅供 load_skill 检索。\n\
         - 创建：发现值得复用的流程时用 skill_manage/propose_skill 沉淀——description 决定未来\
-        何时被触发，要写清「做什么 + 何时用」。\n"
+        何时被触发，要写清「做什么 + 何时用」：首句点明何时用、关键用例放最前（检索按开头匹配），\
+        描述超过上限（默认 SKILL_DESC_MAX_CHARS=512 字符，AGENTSCOPE_SKILL_DESC_MAX_CHARS 可调）会被截断。\n"
     } else {
         "- 安装/沉淀：本工作区未开放 skill 安装工具（skill_manage/propose_skill）——需要新 skill \
         或发现值得沉淀的流程时，在汇报里建议用户安装；不要调用未提供的工具。\n"
@@ -1723,5 +1753,35 @@ mod tests {
         assert!(!SkillSecurityScanner::should_allow(TrustLevel::Community, Verdict::Caution));
         assert!(SkillSecurityScanner::should_allow(TrustLevel::AgentCreated, Verdict::Safe));
         assert!(!SkillSecurityScanner::should_allow(TrustLevel::AgentCreated, Verdict::Dangerous));
+    }
+
+    #[test]
+    fn l1_descriptions_are_clipped_to_budget() {
+        // 超预算截断到上限并追加省略号。
+        let long = "x".repeat(600);
+        let clipped = super::clip_description(&long, super::SKILL_DESC_MAX_CHARS);
+        assert_eq!(clipped.chars().count(), super::SKILL_DESC_MAX_CHARS + 1);
+        assert!(clipped.ends_with('…'));
+        // 预算内原样。
+        assert_eq!(super::clip_description("short", super::SKILL_DESC_MAX_CHARS), "short");
+        // 多字节中文按字符截断，不产生半字符。
+        let cn = "描".repeat(600);
+        assert!(super::clip_description(&cn, super::SKILL_DESC_MAX_CHARS)
+            .chars()
+            .all(|c| c == '描' || c == '…'));
+        // 渲染进 L1 清单：超长条目的行不超预算太多（name + 截断标记）。
+        let out = super::skill_section_markdown(&[("demo".to_owned(), long)], true);
+        let line = out.lines().find(|l| l.contains("  - demo: ")).unwrap();
+        assert!(line.chars().count() < super::SKILL_DESC_MAX_CHARS + 40, "{line}");
+    }
+
+    #[test]
+    fn desc_cap_env_override_is_validated() {
+        // 缺省/空/非法/非正数回落默认；带空白的合法值生效。
+        assert_eq!(super::resolve_max_desc_chars(None), super::SKILL_DESC_MAX_CHARS);
+        assert_eq!(super::resolve_max_desc_chars(Some("")), super::SKILL_DESC_MAX_CHARS);
+        assert_eq!(super::resolve_max_desc_chars(Some("abc")), super::SKILL_DESC_MAX_CHARS);
+        assert_eq!(super::resolve_max_desc_chars(Some("0")), super::SKILL_DESC_MAX_CHARS);
+        assert_eq!(super::resolve_max_desc_chars(Some(" 256 ")), 256);
     }
 }

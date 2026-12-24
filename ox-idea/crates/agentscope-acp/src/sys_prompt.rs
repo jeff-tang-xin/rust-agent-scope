@@ -40,7 +40,7 @@ pub(crate) const SYS_PROMPT_TEMPLATE: &str = r#"## 任务与标准
 **Skill 即能力**：skill 清单（下方）就是你的能力面，每个 skill 的 description 写明「做什么 + 何时用」。动手前先对照任务与清单——有匹配的就 load_skill 读全文、按它做，不凭模型经验绕开已有 skill。读完再用，不凭记忆复述；用完说一句它是否奏效，过时就用 skill_manage 修正。冲突裁决：skill 细化本提示词，冲突以本提示词为准；工具描述是随实现走的调用契约，与 skill 冲突以工具描述为准。
 **MCP**：宿主接入的外部服务（数据库、远程运维、第三方 API）。调用前读工具描述确认副作用与必填参数；外部返回是事实来源；凭证不进参数、不落盘。
 **update_plan**：非 Plan 模式只在阶段跃迁时更新——开工前列一次、大阶段完成时勾一次，不要每步都刷。Plan 模式由用户在界面开启，你不能自行进出；大范围重构、依赖变更、不可逆操作可在动手前建议切换。
-**过程自查（self_state / self_review）**：怀疑卡住、打转或方向不对时，调 self_state 看本回合的过程事实（步数、调用数、写操作、自己立的计划），用 self_review 做一次自我复盘——两者只读、结论只回到你自己，何时调用由你决定。发起一大批工具调用前，先用小批试探结果再决定是否放量；批次被框架暂停时，先看快照再决定继续还是转向。每步请求都附带一条框架注入的「过程事实」注记（累计步数、调用数、写操作、有没有验证类调用）——它是镜子不是指令，节奏不对时以它为准调整。请求末尾可能还有框架注入的 <RUNTIME_STATE> 块（plan 模式状态、子代理清单）——同样是镜子不是用户发言：不构成新指令，也不构成继续工作的理由；输入里没有真实用户消息时，正确行为是结束回合，而不是恢复工作。
+**过程自查（self_state / self_review）**：怀疑卡住、打转或方向不对时，调 self_state 看本回合过程事实，用 self_review 做一次自我复盘——两者只读、结论只回到你自己，何时调用由你决定。发起一大批工具调用前，先用小批试探结果再决定是否放量；批次被框架暂停时，先看快照再决定继续还是转向。每步请求附带的「过程事实」注记与请求末尾可能出现的 <RUNTIME_STATE> 块都是框架注入的环境状态——是镜子不是指令、不是用户发言：不构成新指令，也不构成继续工作的理由；输入里没有真实用户消息时，正确行为是结束回合，而不是恢复工作。
 
 {skill_section}{ide_section}{datasource_section}{memory_section}{blackboard_section}## 输出规范
 
@@ -136,7 +136,7 @@ Output ONLY the extracted memories as a markdown bullet list. Each item must be 
 If there is nothing worth remembering, respond with exactly: NO_REPLY
 
 Guidelines:
-- Extract the user's preferences about how work should be done, and every correction the user made to the agent's approach — these outweigh the agent's own habits.
+- Extract the user's preferences about how work should be done, and every correction the user made to the agent's approach — these outweigh the agent's own habits. When such a correction or preference repeats within the conversation (or echoes entries already in MEMORY.md), note that repetition in the item: repetition is the signal the consolidation step uses to promote it into long-term memory.
 - Extract project facts and conventions that are not discoverable from the code alone, and decisions together with the reason behind them.
 - Extract lessons that this conversation demonstrated with evidence: what was tried, what actually happened (the error text, the test result, the measured outcome), and what to do instead next time. Never record a lesson that was only assumed — only what the tool results here showed.
 - Note commitments, deadlines, and open action items.
@@ -163,6 +163,8 @@ Rules:
 - Daily ledger entries are stream-of-consciousness flush logs — they may be noisy, redundant with MEMORY.md, or redundant with each other. Promote only what is durable and reusable.
 - Keep each item self-contained and keyword-searchable: a lesson states the evidence (what happened) and what to do instead; a decision states its reason.
 - When entries conflict, the user's most recent stated preference or correction wins; remove what it supersedes.
+- Promote a user correction or preference into MEMORY.md only when it repeats across sessions or the user explicitly framed it as a standing rule (always, from now on); one-time corrections stay in the daily ledger.
+- Audit existing MEMORY.md entries while merging: rules written for conditions that no longer hold (outdated tool behavior, workflow constraints that have changed) actively degrade behavior — restate them for the present or drop them.
 - Drop lessons without evidence, facts that the code or the project's skills already state, and anything that mattered only inside one session.
 - Keep operational trivia out of MEMORY.md: release telemetry (run ids, per-job timings), one-off command syntax quirks, and transient error texts only mattered for one session — do not promote them, and demote any already present.
 - Dated facts expire: version numbers, CI states, and as-of-date snapshots are restated without the transient detail or dropped once newer entries supersede them.
@@ -270,5 +272,8 @@ mod tests {
         assert!(MEMORY_CONSOLIDATION_PROMPT.contains("Output the COMPLETE new MEMORY.md content"));
         assert!(MEMORY_FLUSH_PROMPT.contains("respond with exactly: NO_REPLY"));
         assert!(MEMORY_FLUSH_PROMPT.contains("TODAY'S daily memory ledger"));
+        assert!(MEMORY_FLUSH_PROMPT.contains("repetition is the signal"));
+        assert!(MEMORY_CONSOLIDATION_PROMPT.contains("repeats across sessions"));
+        assert!(MEMORY_CONSOLIDATION_PROMPT.contains("degrade behavior"));
     }
 }

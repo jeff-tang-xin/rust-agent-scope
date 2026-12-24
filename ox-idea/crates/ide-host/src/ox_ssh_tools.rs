@@ -151,6 +151,15 @@ impl Tool for AgentSshTool {
     fn name(&self) -> &str {
         Self::NAME
     }
+    async fn check_permissions(
+        &self,
+        _input: &Value,
+        _context: &agentscope_core::permission::PermissionContextState,
+    ) -> Option<agentscope_core::permission::PermissionDecision> {
+        // 远程执行不可静默放行：自检 RequireApproval 是终审（bypass-immune），
+        // bypass 模式下同样要求用户确认（与 db_dml 同语义）。
+        Some(agentscope_core::permission::PermissionDecision::RequireApproval)
+    }
     fn description(&self) -> &str {
         &self.description
     }
@@ -235,5 +244,25 @@ mod tests {
         let text = render_text(&out);
         assert!(text.ends_with("(output was truncated)"), "{}", &text[text.len().saturating_sub(60)..]);
         assert!(text.chars().count() <= MAX_OUTPUT_CHARS + 30, "{}", text.chars().count());
+    }
+
+    #[test]
+    fn ssh_exec_self_check_is_bypass_immune() {
+        use agentscope_core::permission::{
+            PermissionContextState, PermissionDecision, PermissionEngine, PermissionMode,
+        };
+        // 远程执行不可静默放行：自检 RequireApproval 是终审（裁决链④先于 BYPASS 兜底⑥），
+        // bypass 模式下同样要求确认——与 db_dml 同语义（自检 + 引擎组合裁决都断言）。
+        let tool = AgentSshTool {
+            ssh: Arc::new(ide_ssh::SshManager::new(std::path::PathBuf::from("t-secrets"))),
+            description: String::new(),
+        };
+        let bypass = PermissionContextState::default().with_mode(PermissionMode::Bypass);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let self_check = rt.block_on(tool.check_permissions(&json!({}), &bypass));
+        assert_eq!(self_check, Some(PermissionDecision::RequireApproval));
+        let engine = PermissionEngine::new(bypass);
+        let decision = rt.block_on(engine.check(Some(&tool), AgentSshTool::NAME, &json!({})));
+        assert_eq!(decision, PermissionDecision::RequireApproval);
     }
 }

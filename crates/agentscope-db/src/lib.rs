@@ -778,6 +778,16 @@ impl Tool for DbDmlTool {
         "db_dml"
     }
 
+    async fn check_permissions(
+        &self,
+        _input: &Value,
+        _context: &agentscope_core::permission::PermissionContextState,
+    ) -> Option<agentscope_core::permission::PermissionDecision> {
+        // 数据变更不可静默放行：自检返回 RequireApproval 是终审（bypass-immune，
+        // 排在规则引擎的 BYPASS 兜底之前），bypass 模式下同样要求用户确认。
+        Some(agentscope_core::permission::PermissionDecision::RequireApproval)
+    }
+
     fn description(&self) -> &str {
         "Run a single data-changing SQL statement (INSERT/UPDATE/DELETE/DDL) \
          against a configured database. Every execution requires user \
@@ -1077,5 +1087,29 @@ mod tests {
         assert!(err.contains("multiple"));
         let err = execute(&db, "").await.unwrap_err();
         assert!(err.contains("empty"));
+    }
+
+    #[tokio::test]
+    async fn dml_self_check_is_bypass_immune() {
+        // 数据变更不可静默放行：自检 RequireApproval 是终审（裁决链④先于 BYPASS 兜底⑥），
+        // bypass 模式下同样要求确认——自检与引擎组合裁决都断言，防回归。
+        let tool = DbDmlTool::new(std::sync::Arc::new(DbCatalog::new()), None, None);
+        let bypass = agentscope_core::permission::PermissionContextState::default()
+            .with_mode(agentscope_core::permission::PermissionMode::Bypass);
+        let self_check = tool
+            .check_permissions(&serde_json::json!({}), &bypass)
+            .await;
+        assert_eq!(
+            self_check,
+            Some(agentscope_core::permission::PermissionDecision::RequireApproval)
+        );
+        let engine = agentscope_core::permission::PermissionEngine::new(bypass);
+        let decision = engine
+            .check(Some(&tool), "db_dml", &serde_json::json!({}))
+            .await;
+        assert_eq!(
+            decision,
+            agentscope_core::permission::PermissionDecision::RequireApproval
+        );
     }
 }
