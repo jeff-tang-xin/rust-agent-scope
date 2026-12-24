@@ -107,8 +107,8 @@ jobs:
         with:
           projectPath: ox-idea
           tauriScript: pnpm tauri
-          tagName: v__VERSION__
-          releaseName: 'OXidea v__VERSION__'
+          tagName: ${{ github.ref_name }}
+          releaseName: 'OXidea ${{ github.ref_name }}'
           releaseBody: 'Download the installer for your platform below. In-app auto-update is built in.'
           releaseDraft: false
           prerelease: false
