@@ -287,6 +287,34 @@ pub fn extract_text_content(msg: &Msg) -> String {
     parts.join("\n")
 }
 
+/// 把框架提醒文本追加到消息列表里最后一条工具结果消息的末尾（改写请求副本，
+/// 瞬态）。对齐 Claude Code 的 system-reminder 形态：附着在 tool_result 通道——
+/// 不伪装用户输入、不进系统提示词。文本进 ToolResult 的 output 内部，两个协议
+/// 适配器（OpenAI tool 消息 / Anthropic tool_result 块）都会原样转发。
+/// 没有工具结果消息时返回 `false`，调用方按此跳过本轮注入。
+pub fn append_reminder_to_last_tool_result(messages: &mut [Msg], text: &str) -> bool {
+    let Some(msg) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. })))
+    else {
+        return false;
+    };
+    let Some(block) = msg
+        .content
+        .iter_mut()
+        .rev()
+        .find(|b| matches!(b, ContentBlock::ToolResult { .. }))
+    else {
+        return false;
+    };
+    let ContentBlock::ToolResult { output, .. } = block else {
+        return false;
+    };
+    output.push(ContentBlock::Text { text: text.to_string() });
+    true
+}
+
 /// 消息是否含多模态内容（图像 / 音频 / 视频 / 通用数据）。
 pub fn has_media_content(msg: &Msg) -> bool {
     msg.content.iter().any(|block| {

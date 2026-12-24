@@ -50,7 +50,8 @@ const SUBAGENT_SECTION_TEMPLATE: &str = r#"
 - 何时委派：可独立交付、可并行、或需要隔离上下文（大量读取/研究）；几次工具调用能做完的自己做完，不为用而用。
 - 派发纪律：同一阶段的子任务在同一轮用 {spawn} 一次性全派（并发执行），全部返回后统一验收——派一个等一个会让并行退化成串行；label 必传且按「agentId-阶段号」命名（如 coder-s2），不传 label 的同名派发会被判定为同一实例；任务描述带齐上下文（相关路径、已确认事实、不用再查的部分）与可验证的交付物。追加指令用 {send}，在途实例用 {list} 查。
 - 返回异常（被截断、明显没做完）：先查它落盘的中间产物，再续派或重派，不原样重试；同一子代理最多 2 次，仍不达标自己接手。
-- 后台：timeout_seconds=0 转后台拿 task_id，完成后结果自动推送给你；同步派发超时不会丢任务——自动转后台，不要重试同一任务。{tasks}
+- 后台：timeout_seconds=0 转后台拿 task_id，完成后结果自动推送给你；同步派发超时不会丢任务——自动转后台，不要重试同一任务。
+- 可用 agent id：`general-purpose`（进程内子代理，当前唯一类型）。{tasks}
 "#;
 
 /// 渲染 `## Subagents` 指引段（对应 Java `renderSubagentSection`）。
@@ -140,40 +141,30 @@ pub fn render_subagent_catalog(manager: &DefaultAgentManager) -> String {
         .join("\n")
 }
 
-/// 构造易变状态尾消息（对应 Java `buildSubagentStateMsg`）：可见代理目录 +
-/// 异步任务摘要；两者皆空时返回 `None`。
+/// 构造易变状态注入文本（对应 Java `buildSubagentStateMsg`）：异步任务摘要；
+/// 无实质内容时返回 `None`——静态代理目录已进 SUBAGENT_SECTION_TEMPLATE。
+/// 返回的文本由调用方附着到最后一条工具结果末尾（不伪装用户输入）。
 #[must_use]
-pub fn build_subagent_state_msg(
-    manager: &DefaultAgentManager,
+pub fn build_subagent_state_text(
+    _manager: &DefaultAgentManager,
     task_summary: Option<&str>,
-) -> Option<Msg> {
-    let catalog = render_subagent_catalog(manager);
-    let has_tasks = task_summary.is_some_and(|s| !s.trim().is_empty());
-    if catalog.is_empty() && !has_tasks {
+) -> Option<String> {
+    let summary = task_summary?.trim();
+    if summary.is_empty() {
         return None;
     }
     let mut sb = String::from("<RUNTIME_STATE>\n");
-    // 自我声明身份：尾消息以 user 角色挂在请求末尾，渲染层会把它呈现成
-    // 「用户最新输入」——不声明就会被模型当成新指令而抢跑（暂停后被唤醒的根因）。
-    sb.push_str(
-        "Framework-injected runtime state (not user speech): no instruction here, no reason to keep working.\n",
-    );
-    if !catalog.is_empty() {
-        sb.push_str("### Available agent ids\n");
-        sb.push_str(&catalog);
-        sb.push('\n');
-    }
-    if let Some(summary) = task_summary {
-        sb.push_str(summary.trim());
-        sb.push('\n');
-    }
+    sb.push_str("Framework-injected runtime state (not user speech).\n");
+    sb.push_str(summary);
+    sb.push('\n');
     sb.push_str("</RUNTIME_STATE>");
-    Some(synthetic_user_msg(sb, "subagent_state"))
+    Some(sb)
 }
 
-/// 构造合成消息（role=user、name=system、带 synthetic 元数据）。
-fn synthetic_user_msg(text: String, kind: &str) -> Msg {
-    Msg::user("system", text).with_metadata(serde_json::json!({
+/// 构造合成消息（role=system、带 synthetic 元数据）——任何情况下不以 user 角色
+/// 伪装提醒：user 角色会被渲染成「用户最新输入」，噪音极大（用户明确要求）。
+fn synthetic_system_msg(text: String, kind: &str) -> Msg {
+    Msg::system("system", text).with_metadata(serde_json::json!({
         metadata_keys::SYNTHETIC: true,
         metadata_keys::REMINDER_KIND: kind,
     }))
@@ -253,7 +244,7 @@ pub fn build_delivery_reminder(deliveries: &[TaskDelivery], task_tools: bool) ->
         sb.push_str("\nIf you need a single task's full output, call task_output(task_id=..., block=false).\n");
     }
     sb.push_str("</system-reminder>");
-    synthetic_user_msg(sb, "task_delivery")
+    synthetic_system_msg(sb, "task_delivery")
 }
 
 /// 构造当前会话的在途任务摘要（对应 Java `buildTaskSummary`）；无可见任务时
@@ -439,8 +430,13 @@ impl Middleware for SubagentsMiddleware {
             &session_id,
             self.task_tools,
         );
-        if let Some(state_msg) = build_subagent_state_msg(&self.manager, task_summary.as_deref()) {
-            messages.push(state_msg);
+        if let Some(text) = build_subagent_state_text(&self.manager, task_summary.as_deref()) {
+            // 附着到最后一条工具结果末尾（对齐 CC system-reminder 形态）——
+            // 不伪装用户输入、不进系统提示词；无工具结果时本轮跳过。
+            let _ = agentscope_core::formatter::append_reminder_to_last_tool_result(
+                &mut messages,
+                &text,
+            );
         }
 
         ReasoningInput {
@@ -575,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn build_subagent_state_msg_carries_catalog_and_tasks() {
+    fn build_subagent_state_text_carries_task_summary() {
         let manager = Arc::new(DefaultAgentManager::new());
         manager.refresh_entries(vec![
             SubagentEntry::new("worker", None, Arc::new(|_rc: &RuntimeContext| {
@@ -587,25 +583,20 @@ mod tests {
                 Arc::new(|_rc: &RuntimeContext| Err("unused".to_string())),
             ),
         ]);
-        // 目录 + 任务摘要
-        let msg = build_subagent_state_msg(&manager, Some("\n### Async tasks\n- task_id: t1"))
+        // 任务摘要（静态目录已进 sys_prompt，不再进尾消息）
+        let text = build_subagent_state_text(&manager, Some("\n### Async tasks\n- task_id: t1"))
             .unwrap();
-        let text = msg.text();
         assert!(text.starts_with(
-            "<RUNTIME_STATE>\nFramework-injected runtime state (not user speech): no instruction here, no reason to keep working.\n### Available agent ids\n"
+            "<RUNTIME_STATE>\nFramework-injected runtime state (not user speech).\n"
         ));
-        assert!(text.contains("- `worker`:"));
-        // 无声明的编程注册条目 description 为空
-        assert!(text.contains("- `worker`: \n") || text.contains("- `worker`:
-"));
-        assert!(!text.contains("ghost"), "hidden entry must be filtered out");
+        assert!(!text.contains("- `worker`:"));
+        assert!(!text.contains("### Available agent ids"), "static catalog must not be re-injected");
         assert!(text.contains("### Async tasks"));
         assert!(text.ends_with("</RUNTIME_STATE>"));
-        assert_eq!(synthetic_kind(&msg).as_deref(), Some("subagent_state"));
-        // 两者皆空 → None
+        // 无任务摘要 → None（catalog 不再参与判定）
         let empty = Arc::new(DefaultAgentManager::new());
-        assert!(build_subagent_state_msg(&empty, None).is_none());
-        assert!(build_subagent_state_msg(&empty, Some("  ")).is_none());
+        assert!(build_subagent_state_text(&empty, None).is_none());
+        assert!(build_subagent_state_text(&empty, Some("  ")).is_none());
     }
 
     #[test]
@@ -768,11 +759,37 @@ mod tests {
             },
         )
         .unwrap();
+        // 一个不完成的运行中任务：让任务摘要非空（附着路径可被断言）。
+        repo.put_task(
+            &ctx,
+            "t10",
+            "worker",
+            "sess-9",
+            TaskRunSpec::Local {
+                execution: Arc::new(|| {
+                    Box::pin(async {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        Ok("never".to_string())
+                    })
+                }),
+            },
+        )
+        .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
         // 触发 on_reasoning
         let input = ReasoningInput {
-            messages: vec![Msg::system("system", "base"), Msg::user("user", "hi")],
+            messages: vec![
+                Msg::system("system", "base"),
+                Msg::user("user", "hi"),
+                Msg::tool_result(
+                    "system",
+                    "call_1",
+                    "some_tool",
+                    "tool output",
+                    agentscope_core::message::ToolResultState::Success,
+                ),
+            ],
             options: Default::default(),
         };
         let out = middleware.on_reasoning(&ctx, input);
@@ -787,16 +804,22 @@ mod tests {
             .find(|m| synthetic_kind(m).as_deref() == Some("task_delivery"))
             .expect("delivery reminder injected");
         assert!(delivery.text().contains("payload-9"));
-        assert_eq!(delivery.role, Role::User);
-        // 3) 运行态尾消息（目录 + 任务摘要）
-        let state = messages
+        assert_eq!(delivery.role, Role::System);
+        // 3) 任务摘要附着到最后一条工具结果末尾（不伪装独立消息）
+        let tool_msg = messages
             .iter()
-            .find(|m| synthetic_kind(m).as_deref() == Some("subagent_state"))
-            .expect("state message injected");
-        assert!(state.text().contains("### Available agent ids"));
-        assert!(state.text().contains(GENERAL_PURPOSE_NAME));
-        // 已投递任务不再出现在摘要里
-        assert!(!state.text().contains("task_id: t9"));
+            .rev()
+            .find(|m| m.role == Role::Tool)
+            .expect("tool result message");
+        // Msg::text() 只取顶层 Text 块；附着文本进 ToolResult.output，用
+        // extract_text_content（适配器同款序列化路径）观察。
+        let tool_text = agentscope_core::formatter::extract_text_content(tool_msg);
+        assert!(tool_text.contains("<RUNTIME_STATE>"));
+        assert!(!tool_text.contains("### Available agent ids"));
+        assert!(!tool_text.contains(GENERAL_PURPOSE_NAME));
+        // 已投递任务不再出现在摘要里；未终态任务在
+        assert!(!tool_text.contains("task_id: t9"));
+        assert!(tool_text.contains("task_id: t10"));
         // 4) 投递消息已持久化进 AgentState.context
         let state_after = agent
             .delegate()
@@ -824,7 +847,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_reasoning_without_tasks_only_adds_section_and_state() {
+    async fn on_reasoning_without_tasks_only_adds_section() {
         let workspace = temp_dir("clean");
         let agent = HarnessAgentBuilder::new()
             .model(MockModel::single("ok"))
@@ -840,13 +863,9 @@ mod tests {
                 options: Default::default(),
             },
         );
-        // SYSTEM 头 + 运行态尾消息，无投递
-        assert_eq!(out.messages.len(), 2);
+        // SYSTEM 头并入；无任务摘要 → 不再有运行态尾消息（静态目录不重播）
+        assert_eq!(out.messages.len(), 1);
         assert!(out.messages[0].text().contains("## Subagents"));
-        assert_eq!(
-            synthetic_kind(&out.messages[1]).as_deref(),
-            Some("subagent_state")
-        );
         agent.close();
         std::fs::remove_dir_all(&workspace).ok();
     }

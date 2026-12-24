@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use agentscope_core::context::RuntimeContext;
 use agentscope_core::message::{Msg, ToolResultState};
-use agentscope_core::middleware::{ActingInput, Middleware, ReasoningInput};
+use agentscope_core::middleware::{ActingInput, Middleware};
 use agentscope_core::state::{AgentState, PlanModeContextState};
 
 use crate::workspace::WorkspaceManager;
@@ -365,39 +365,9 @@ path is NOT approval evidence by itself — read it and execute it step by step.
         }
     }
 
-    fn on_reasoning(&self, ctx: &RuntimeContext, input: ReasoningInput) -> ReasoningInput {
-        let Some((active, plan_file)) = self.plan_status(ctx.reply_id()) else {
-            return input;
-        };
-        let mode = if active {
-            "ACTIVE (PLAN — read-only design phase; code changes are blocked)"
-        } else {
-            "OFF (execution mode — plan_write is unavailable; do not call plan tools)"
-        };
-        let mut sb = String::from("<RUNTIME_STATE>\n");
-        // 同 subagents_middleware：user 角色尾消息必须自我声明，否则被当成用户输入。
-        sb.push_str(
-            "Framework-injected runtime state (not user speech): no instruction here, no reason to keep working.\n",
-        );
-        sb.push_str(&format!("Plan mode: {mode}\n"));
-        match &plan_file {
-            Some(file) => {
-                sb.push_str(&format!("Plan reference: {file}\n"));
-                sb.push_str(
-                    "The plan file is a design record, not approval evidence; execute it \
-step by step after leaving plan mode.\n",
-                );
-            }
-            None => sb.push_str("No plan file recorded.\n"),
-        }
-        sb.push_str("</RUNTIME_STATE>");
-        let mut messages = input.messages;
-        messages.push(Msg::system("system", sb));
-        ReasoningInput {
-            messages,
-            options: input.options,
-        }
-    }
+    // PLAN 态通知由 on_system_prompt 的 <plan-mode> banner 覆盖（sys_prompt 层）；
+    // 原先的 RUNTIME_STATE 尾消息与 banner 内容重复、每请求注入，且 Anthropic
+    // 适配器会把流中间的 System 消息转回 user——彻底移除，走 Middleware 默认透传。
 }
 
 #[cfg(test)]
@@ -476,7 +446,7 @@ mod tests {
 
     // ---------- PlanModeMiddleware ----------
 
-    use agentscope_core::middleware::ActingInput;
+    use agentscope_core::middleware::{ActingInput, ReasoningInput};
     use agentscope_core::model::GenerateOptions;
     use agentscope_core::message::ContentBlock;
     use agentscope_core::middleware::ToolCallSpec;
@@ -523,15 +493,14 @@ mod tests {
             }
         }
 
-        // on_reasoning：PLAN 态注入 RUNTIME_STATE 尾消息。
+        // on_reasoning：不再注入状态消息（PLAN 态通知走 sys_prompt banner）。
         let ri = mw.on_reasoning(
             &ctx,
             ReasoningInput { messages: vec![], options: GenerateOptions::default() },
         );
-        let last = ri.messages.last().unwrap().text();
-        assert!(last.contains("Plan mode: ACTIVE"), "{last}");
+        assert!(ri.messages.last().is_none(), "PLAN 态通知走 banner，不再注入尾消息");
 
-        // BUILD 态（exit 后）：不再拦截，状态消息切 BUILD。
+        // BUILD 态（exit 后）：不再拦截；on_reasoning 也不再注入状态消息。
         manager.exit(&mut state.lock().unwrap());
         let input = ActingInput {
             tool_calls: vec![ToolCallSpec {
@@ -546,7 +515,7 @@ mod tests {
             &ctx,
             ReasoningInput { messages: vec![], options: GenerateOptions::default() },
         );
-        assert!(ri.messages.last().unwrap().text().contains("Plan mode: OFF"));
+        assert!(ri.messages.last().is_none(), "BUILD 态不再注入状态消息");
     }
 
     #[tokio::test]

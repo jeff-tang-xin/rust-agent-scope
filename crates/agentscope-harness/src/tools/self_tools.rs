@@ -418,12 +418,9 @@ impl Middleware for ProcessFactsMiddleware {
         let Some(line) = process_facts_line(&self.config, &state) else {
             return input;
         };
-        let mut note = Msg::user("system", line).with_metadata(serde_json::json!({
-            (agentscope_core::message::metadata_keys::SYNTHETIC): true,
-            (agentscope_core::message::metadata_keys::REMINDER_KIND): PROCESS_FACTS_REMINDER_KIND,
-        }));
-        note.id = "agentscope:process_facts".to_string();
-        input.messages.push(note);
+        // 附着到最后一条工具结果末尾（对齐 Claude Code 的 system-reminder 形态）：
+        // 不伪装用户输入、不进系统提示词、瞬态不进历史；无工具结果时本轮跳过。
+        agentscope_core::formatter::append_reminder_to_last_tool_result(&mut input.messages, &line);
         input
     }
 }
@@ -982,21 +979,25 @@ mod tests {
         let input = mw.on_reasoning(
             &ctx,
             ReasoningInput {
-                messages: vec![Msg::user("user", "继续")],
+                messages: vec![
+                    Msg::user("user", "继续"),
+                    Msg::tool_result(
+                        "system",
+                        "call_1",
+                        "some_tool",
+                        "tool output",
+                        agentscope_core::message::ToolResultState::Success,
+                    ),
+                ],
                 options: GenerateOptions::default(),
             },
         );
-        assert_eq!(input.messages.len(), 2, "应恰好注入一条事实注记");
+        assert_eq!(input.messages.len(), 2, "附着不改消息数");
         let note = input.messages.last().unwrap();
-        assert!(note.text().contains("过程事实"), "{}", note.text());
-        let kind = note
-            .metadata
-            .as_ref()
-            .and_then(|m| m.as_object())
-            .and_then(|o| o.get(agentscope_core::message::metadata_keys::REMINDER_KIND))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        assert_eq!(kind, PROCESS_FACTS_REMINDER_KIND);
+        // Msg::text() 只取顶层 Text 块；附着文本进 ToolResult.output，用
+        // extract_text_content（适配器同款序列化路径）观察。
+        let note_text = agentscope_core::formatter::extract_text_content(note);
+        assert!(note_text.contains("过程事实"), "{}", note_text);
         // 瞬态：只改写请求副本，不落进活状态历史。
         assert_eq!(state.lock().unwrap().context.len(), before, "注记不进历史");
     }

@@ -57,7 +57,7 @@ pub use memory::{
 pub use middleware_memory::{MemoryFlushMiddleware, MemoryMaintenanceMiddleware};
 pub use plan::{PlanModeManager, PlanModeMiddleware};
 pub use subagents_middleware::{
-    build_delivery_reminder, build_subagent_state_msg, build_task_summary,
+    build_delivery_reminder, build_subagent_state_text, build_task_summary,
     is_visible_to_llm, prepend_to_system_message, render_subagent_catalog,
     render_subagent_section, state_literal, SubagentsMiddleware, MAX_DELIVERIES_PER_REMINDER,
     MAX_TASK_SUMMARY_ENTRIES,
