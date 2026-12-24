@@ -100,7 +100,7 @@ fn estimate_text(text: &str) -> usize {
 // ---------------------------------------------------------------------------
 
 /// 默认摘要提示词（对齐 Java `DEFAULT_SUMMARY_PROMPT`，结构化抽取 + 逐字保留
-/// 可复用字符串 + 链式合并 + 不提及压缩步骤本身）。
+/// 可复用字符串 + 链式合并 + 不提及压缩步骤本身 + 紧凑度预算与命令流水排除）。
 pub const DEFAULT_SUMMARY_PROMPT: &str = r#"<role>
 Context Extraction Assistant
 </role>
@@ -132,10 +132,10 @@ The most important context, decisions, reasoning, and rejected options.
 Files or resources created, modified, or accessed (with specific paths and changes).
 
 ## COMMANDS AND ERRORS
-Commands, queries, or API calls that matter, and any error messages encountered — copied verbatim where they must be reproduced or avoided.
+Commands, queries, or API calls that still matter for the next steps, and any error messages encountered — copied verbatim where they must be reproduced or avoided. Do not replay every command that was run: a log of past commands is not context.
 
 ## NEXT STEPS
-Specific tasks remaining to achieve the session intent.
+Specific tasks remaining to achieve the session intent, including anything in flight: half-finished edits, verification that has not run yet, decisions still waiting on the user.
 </instructions>
 
 <extraction_rules>
@@ -143,6 +143,7 @@ Specific tasks remaining to achieve the session intent.
 - Keep durable facts and decisions; drop superseded intermediate state (old file versions, outdated hypotheses, already-resolved blockers).
 - If the history already contains an earlier summary, merge it with the new material into ONE coherent summary — never output two summary generations.
 - Record failures and rejected approaches briefly, so the work is not repeated.
+- Keep the summary compact: the shortest text that still preserves the sections above. Dense and specific beats long and exhaustive.
 </extraction_rules>
 
 <secrecy>
