@@ -820,8 +820,20 @@ fn assemble_agent(
                 sandboxed(root.clone()),
             ))
         });
+    // 全局记忆工作区（用户级 ~/.oxidea/agent，跨项目）：未命中项目也装配——
+    // 跨项目常识（USER.md/全局 MEMORY.md）随处可用。flush/consolidation 不挂
+    // 全局层（全局无台账；写入只来自 memory_save scope=global 与审核分流）。
+    let user_memory_ws = host_ctx
+        .user_memory_root
+        .as_ref()
+        .map(|root| {
+            Arc::new(WorkspaceManager::with_filesystem(
+                root.clone(),
+                sandboxed(root.clone()),
+            ))
+        });
     if let Some(ws) = &memory_ws {
-        let tools = MemoryToolSet::new(Arc::clone(ws));
+        let tools = MemoryToolSet::new(Arc::clone(ws), user_memory_ws.as_ref().map(Arc::clone));
         toolkit.register(Arc::new(tools.memory_save));
         toolkit.register(Arc::new(tools.memory_get));
         toolkit.register(Arc::new(tools.memory_search));
@@ -1015,21 +1027,37 @@ fn assemble_agent(
         // `<workspace>/.ox/evicted/`，ox-idea 的隐藏目录域是 .oxidea。
         .compaction(compaction_config_from(env, cwd));
     if let Some(ws) = &memory_ws {
+        // 黑板存储：memory 审核候选与压缩恢复包共用同一数据源（同根 blackboard.json）。
+        let board_store = BlackboardStore::new(ws.root().join("blackboard.json"));
         // 记忆管线参数化：抽取 / 合并提示词换成内置 agent 专用版（带证据的过程性
         // 教训、用户纠正优先）；模型用 profile 的辅助模型（`auxModel`，与图片描述同一
         // 实例），没配则 config.model 为 None → middleware 回落主模型；flush 节流由
         // `AGENTSCOPE_MEMORY_FLUSH_EVERY` 控制，缺省每轮调用后都 flush（框架默认）。
         let memory_config = MemoryConfig {
             model: memory_model,
+            // 「轻量处理、主力审核」：抽取与合并用辅助模型（auxModel），晋升前
+            // 的候选条目批量审核用主力模型把关——记忆污染是跨会话伤害，审核
+            // 只在 consolidation 候选出现时触发，成本可控。
+            review_model: Some(Arc::clone(&model)),
             flush_prompt: Some(crate::sys_prompt::MEMORY_FLUSH_PROMPT.to_owned()),
             consolidation_prompt: Some(crate::sys_prompt::MEMORY_CONSOLIDATION_PROMPT.to_owned()),
             flush_trigger: memory_flush_trigger_from(env),
+            // 全局层 + 黑板候选：审核分流的 global/用户档案条目写入 ~/.oxidea/agent，
+            // 黑板 conclusion/finding 并入审核候选（结论统一策展进档案柜）。
+            user_workspace: user_memory_ws.clone(),
+            blackboard: Some(board_store.clone()),
             ..MemoryConfig::default()
         };
         builder = builder
             .with_memory_workspace(Arc::clone(ws))
+            // 压缩恢复包数据源（蓝本 §7）：压缩提交后注入黑板最近结论 + 自查引导。
+            .with_blackboard(board_store)
             .middleware(Arc::new(MemoryFlushMiddleware::new(Arc::clone(ws), Arc::clone(&model), &memory_config)))
             .middleware(Arc::new(MemoryMaintenanceMiddleware::new(Arc::clone(ws), Arc::clone(&model), &memory_config)));
+    }
+    // 全局记忆层挂载（独立于项目层：未命中项目的会话也有跨项目常识）。
+    if let Some(ws) = &user_memory_ws {
+        builder = builder.with_user_memory_workspace(Arc::clone(ws));
     }
     if let Some(store) = &state_store {
         builder = builder.state_store(Arc::clone(store));
@@ -2364,6 +2392,7 @@ mod tests {
             tools: Vec::new(),
             memory_root: Some(memory_root.clone()),
             project_brief: None,
+            user_memory_root: None,
             ide_snapshot: None,
         }));
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
@@ -2403,6 +2432,7 @@ mod tests {
             tools: Vec::new(),
             memory_root: Some(memory_root.clone()),
             project_brief: None,
+            user_memory_root: None,
             ide_snapshot: None,
         }));
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
@@ -2725,6 +2755,7 @@ mod tests {
             tools: Vec::new(),
             memory_root: None,
             project_brief: None,
+            user_memory_root: None,
             ide_snapshot: None,
         }));
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];
@@ -2805,6 +2836,7 @@ mod tests {
             tools: vec![Arc::new(EchoTool)],
             memory_root: None,
             project_brief: None,
+            user_memory_root: None,
             ide_snapshot: None,
         }));
         let env = vec![("AGENTSCOPE_MAX_ITERS".to_owned(), "5".to_owned())];

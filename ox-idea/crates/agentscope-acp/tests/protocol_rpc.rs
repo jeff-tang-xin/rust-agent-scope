@@ -115,6 +115,7 @@ async fn session_new_assembles_memory_pipeline_from_host_context() {
         tools: Vec::new(),
         memory_root: Some(memory_root.clone()),
         project_brief: None,
+        user_memory_root: None,
         ide_snapshot: None,
     }));
 

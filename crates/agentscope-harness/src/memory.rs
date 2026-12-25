@@ -9,6 +9,7 @@
 //! [`MemoryConfig`] 统一配置 flush（抽取）与 consolidation（合并）两条
 //! LLM 驱动的管线；[`MemoryBackgroundTasks`] 跟踪在途后台任务供关闭时等待静默。
 
+use std::io::Write as _;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -70,6 +71,340 @@ Rules:
 
 Output the COMPLETE new MEMORY.md content (not just a diff). Use markdown."#;
 
+/// 默认 consolidation 审核提示词（「轻量处理、主力审核」的主力把关步）：合并前
+/// 先用它审一遍候选条目，按「类型 × 作用域」三段输出（全局方法论/环境、用户
+/// 档案、项目）；全无晋升价值时回 `NO_REPLY`。裸输出（不守协议）一律按项目
+/// 段处理——回落安全，宁多勿丢。
+pub const DEFAULT_REVIEW_PROMPT: &str = r#"You are the quality gate between raw memory extraction and consolidation. You decide what deserves to be remembered, at which scope, and of which kind. You are given these inputs:
+1. The current project MEMORY.md content (curated memory scoped to THIS project).
+2. The current global MEMORY.md content (curated methodology lessons and machine environment facts, true across projects).
+3. The current USER.md content (user preferences, working habits, and emotional patterns — about the person, not any project).
+4. Candidate entries extracted since the last consolidation (daily ledger + blackboard conclusions).
+
+For each candidate decide: keep (rewrite it into a precise, self-contained fact), merge it with an existing entry, or drop it. Rules:
+- Drop noise: routine tool invocations, ephemeral status updates, greetings, transient state.
+- Drop duplicates: candidates already covered by any of the three memory files.
+- Rewrite vague entries into precise, self-contained facts; keep dates, names and specifics.
+- Scope test: "would this still be true in ANY other project?" Yes -> global; no -> project.
+- Kind test: user preferences / working habits / durable emotional patterns -> USER profile; reusable methodology lessons ("how to do things right") and verified machine environment facts -> global MEMORY; everything project-specific -> project MEMORY.
+- Supersede: when a candidate contradicts an existing entry, output the corrected statement and end it with " (supersedes the earlier entry about ...)".
+- Safety rules the user explicitly stated (e.g. never commit secrets, confirm before delete/push) get a locked prefix — they must never be overridden by project context.
+
+Output at most three sections, each a markdown bullet list, in this exact format:
+
+<GLOBAL_MEMORY>
+- methodology / environment facts true in any project
+</GLOBAL_MEMORY>
+
+<USER_PROFILE>
+- preferences / habits / emotional patterns (about the person)
+</USER_PROFILE>
+
+<PROJECT_MEMORY>
+- facts scoped to this project
+</PROJECT_MEMORY>
+
+<KNOWLEDGE>
+- project knowledge worth archiving beyond MEMORY.md capacity (complete playbooks, pitfall collections, workflow reference)
+- one entry per item:
+  TOPIC: <kebab-case topic name, e.g. build-verification>
+  CONTENT: <knowledge body, one paragraph>
+</KNOWLEDGE>
+
+Omit a section that has no entries. IMPORTANT: any output OUTSIDE these four tags (including bare bullets without tags) is treated as project-scoped. If nothing deserves promotion in any scope, respond with exactly: NO_REPLY"#;
+
+/// 审核输出按「类型 × 作用域」解析后的三段（各段为原文，None = 该段无条目）。
+#[derive(Debug, Default, PartialEq)]
+pub struct ReviewSections {
+    /// `<GLOBAL_MEMORY>` 段：跨项目方法论/环境事实 → 追加全局 MEMORY.md。
+    pub global: Option<String>,
+    /// `<USER_PROFILE>` 段：用户偏好/习惯/情绪模式 → 追加 USER.md。
+    pub user: Option<String>,
+    /// `<PROJECT_MEMORY>` 段与所有裸输出（不守协议的回落）→ 项目合并流。
+    pub project: Option<String>,
+    /// `<KNOWLEDGE>` 段：超出记忆容量但有长期复用价值的项目知识 →
+    /// 按 TOPIC 归档 `knowledge/<topic>.md`（策展时语义归类）。
+    pub knowledge: Vec<KnowledgeEntry>,
+}
+
+impl ReviewSections {
+    /// 全空（含 knowledge 空）= 全部否决（或空响应）。
+    pub fn is_empty(&self) -> bool {
+        self.global.is_none()
+            && self.user.is_none()
+            && self.project.is_none()
+            && self.knowledge.is_empty()
+    }
+}
+
+/// 一条待归档知识（`<KNOWLEDGE>` 段里的一对 `TOPIC:` / 正文）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeEntry {
+    /// 主题名（kebab-case 由审核模型给出；写入前再 sanitize）。
+    pub topic: String,
+    /// 知识正文（TOPIC 行之后的全部行，`CONTENT:` 前缀行可选并剥除）。
+    pub content: String,
+}
+
+/// 解析审核模型的三段输出：按 `<GLOBAL_MEMORY>` / `<USER_PROFILE>` /
+/// `<PROJECT_MEMORY>` 标签切段（段体保真原文）；标签外的裸输出（旧协议或
+/// 模型不守规矩）一律归 project——回落安全，宁多勿丢。`NO_REPLY` 与空响应
+/// 返回全空（调用方视为全部否决）。闭标签缺失时取到文本尾（宽容解析）。
+pub fn parse_review_sections(text: &str) -> ReviewSections {
+    let trimmed = text.trim();
+    let mut sections = ReviewSections::default();
+    if trimmed.is_empty() || trimmed == "NO_REPLY" {
+        return sections;
+    }
+
+    let mut project_outside: Vec<String> = Vec::new();
+    let mut cursor = trimmed;
+    loop {
+        // 找下一个已知的段标签；找不到则剩余部分全部按裸输出处理。
+        let start = match cursor
+            .find("<GLOBAL_MEMORY>")
+            .or_else(|| cursor.find("<USER_PROFILE>"))
+            .or_else(|| cursor.find("<PROJECT_MEMORY>"))
+            .or_else(|| cursor.find("<KNOWLEDGE>"))
+        {
+            Some(i) => i,
+            None => {
+                if !cursor.trim().is_empty() {
+                    project_outside.push(cursor.trim().to_string());
+                }
+                break;
+            }
+        };
+        // 标签前的散落文本按裸输出归项目段。
+        if !cursor[..start].trim().is_empty() {
+            project_outside.push(cursor[..start].trim().to_string());
+        }
+        let (tag, closer) = if cursor[start..].starts_with("<GLOBAL_MEMORY>") {
+            ("<GLOBAL_MEMORY>", "</GLOBAL_MEMORY>")
+        } else if cursor[start..].starts_with("<USER_PROFILE>") {
+            ("<USER_PROFILE>", "</USER_PROFILE>")
+        } else if cursor[start..].starts_with("<KNOWLEDGE>") {
+            ("<KNOWLEDGE>", "</KNOWLEDGE>")
+        } else {
+            ("<PROJECT_MEMORY>", "</PROJECT_MEMORY>")
+        };
+        let after_tag = &cursor[start + tag.len()..];
+        let (body, rest) = match after_tag.find(closer) {
+            Some(end) => (&after_tag[..end], &after_tag[end + closer.len()..]),
+            // 闭标签缺失：取到文本尾（宽容解析，避免整段丢失）。
+            None => (after_tag, ""),
+        };
+        let body = body.trim();
+        if !body.is_empty() {
+            let bucket = match tag {
+                "<GLOBAL_MEMORY>" => &mut sections.global,
+                "<USER_PROFILE>" => &mut sections.user,
+                "<KNOWLEDGE>" => {
+                    sections.knowledge.extend(parse_knowledge_entries(body));
+                    cursor = rest;
+                    if cursor.trim().is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                _ => &mut sections.project,
+            };
+            *bucket = Some(body.to_string());
+        }
+        cursor = rest;
+        if cursor.trim().is_empty() {
+            break;
+        }
+    }
+    // 裸输出兜底归项目段（与已有 project 文本拼接）。
+    if !project_outside.is_empty() {
+        let extra = project_outside.join("\n");
+        sections.project = Some(match sections.project.take() {
+            Some(existing) => format!("{existing}\n\n{extra}"),
+            None => extra,
+        });
+    }
+    sections
+}
+
+/// 黑板 conclusion/finding 条目格式化为审核候选（最新在前取前 `limit` 条）；
+/// note/risk 是过程性内容不进档案候选。黑板为空或读取失败返回 None。
+/// 审核门传 20（策展候选），压缩恢复包传 5（现场信号摘要）。
+pub(crate) fn blackboard_candidates(
+    store: &crate::blackboard::BlackboardStore,
+    limit: usize,
+) -> Option<String> {
+    let entries = store.list(Some(40)).ok()?;
+    let curated: Vec<String> = entries
+        .iter()
+        .filter(|e| e.kind == "conclusion" || e.kind == "finding")
+        .take(limit)
+        .map(|e| format!("- [blackboard #{} by {}] {}", e.id, e.author, e.content))
+        .collect();
+    (!curated.is_empty()).then(|| curated.join("\n"))
+}
+
+/// 解析 `<KNOWLEDGE>` 段体为知识条目：按 `TOPIC:` 行切分，TOPIC 行之后的
+/// 全部行为正文（可选的 `CONTENT:` 前缀行剥除前缀后并入正文）。没有 TOPIC
+/// 行的内容忽略（半条目不落盘）。空段返回空列表。
+pub fn parse_knowledge_entries(body: &str) -> Vec<KnowledgeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<(String, Vec<&str>)> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(topic) = trimmed.strip_prefix("TOPIC:") {
+            // 遇到下一个 TOPIC：收上一条，开新条。
+            if let Some((topic, content)) = current.take() {
+                if let Some(entry) = finish_knowledge_entry(topic, &content) {
+                    entries.push(entry);
+                }
+            }
+            current = Some((topic.trim().to_string(), Vec::new()));
+        } else if current.is_some() {
+            let content = trimmed.strip_prefix("CONTENT:").unwrap_or(trimmed);
+            if let Some((_, lines)) = current.as_mut() {
+                if !content.trim().is_empty() {
+                    lines.push(content.trim());
+                }
+            }
+        }
+    }
+    if let Some((topic, content)) = current.take() {
+        if let Some(entry) = finish_knowledge_entry(topic, &content) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+/// 收口一条知识：topic 与正文都非空才算条目。
+fn finish_knowledge_entry(topic: String, content_lines: &[&str]) -> Option<KnowledgeEntry> {
+    let content = content_lines.join("\n");
+    if topic.is_empty() || content.is_empty() {
+        return None;
+    }
+    Some(KnowledgeEntry { topic, content })
+}
+
+/// topic 文件名 sanitize：小写、非 `[a-z0-9-]` 折叠为 `-`、去首尾 `-`、
+/// 截 40 字符；空则落 `misc`。同名主题天然合并到同一文件（追加式）。
+fn sanitize_knowledge_topic(topic: &str) -> String {
+    let mut out = String::with_capacity(topic.len());
+    let mut last_dash = false;
+    for ch in topic.chars().take(40) {
+        let mapped = if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            ch
+        } else if ch.is_ascii_uppercase() {
+            ch.to_ascii_lowercase()
+        } else {
+            // 空白、`-`、`_`、中文与其他符号一律折叠为 `-`。
+            '-'
+        };
+        if mapped == '-' && last_dash {
+            continue;
+        }
+        last_dash = mapped == '-';
+        out.push(mapped);
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "misc".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// 一条知识归档进项目知识库：追加 `knowledge/<topic>.md`（`## <日期>` 条目头）
+/// 并重建 `_index.md`。返回写入的文件相对路径。
+pub fn write_knowledge_entry(root: &std::path::Path, topic: &str, content: &str) -> std::io::Result<String> {
+    let file_stem = sanitize_knowledge_topic(topic);
+    let dir = root.join(crate::workspace::constants::KNOWLEDGE_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{file_stem}.md"));
+    let date = today_date();
+    let mut block = format!("\n## {date}\n{content}\n");
+    if path.exists() {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(block.as_bytes())?;
+    } else {
+        block.insert_str(0, &format!("# {file_stem}\n"));
+        std::fs::write(&path, block)?;
+    }
+    rebuild_knowledge_index(&dir)?;
+    Ok(format!("{}/{}.md", crate::workspace::constants::KNOWLEDGE_DIR, file_stem))
+}
+
+/// 从 knowledge/ 目录现状重建 `_index.md`：每文件一行
+/// `- <stem> — <首条目首行截 60 字>`（无描述行只列文件名）。目录空则删除索引。
+fn rebuild_knowledge_index(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut files: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().is_some_and(|ext| ext == "md")
+                    && p.file_name().is_some_and(|n| n != "_index.md")
+            })
+            .collect();
+        files.sort();
+        for file in files {
+            let stem = file
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let summary = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(|l| l.chars().take(60).collect::<String>())
+                });
+            match summary {
+                Some(desc) => lines.push(format!("- {stem} — {desc}")),
+                None => lines.push(format!("- {stem}")),
+            }
+        }
+    }
+    let index_path = dir.join("_index.md");
+    if lines.is_empty() {
+        let _ = std::fs::remove_file(&index_path);
+    } else {
+        std::fs::write(&index_path, format!("{}\n", lines.join("\n")))?;
+    }
+    Ok(())
+}
+
+/// 本地时区的 `YYYY-MM-DD`（知识条目头用，精确到日足够）。
+fn today_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = secs / 86_400;
+    // 简单的天数 → 日期换算（civil-from-days）。
+    let (year, month, day) = civil_from_days(days as i64);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// 天数（自 1970-01-01）转 (y, m, d)，Howard Hinnant 的 civil_from_days 算法。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 /// 统计 `haystack` 中 `needle` 的出现次数。
 fn count_occurrences(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
@@ -129,6 +464,10 @@ impl FlushTrigger {
 pub struct MemoryConfig {
     /// 记忆操作（flush + consolidation）的专用模型；`None` 用 agent 主模型。
     pub model: Option<Arc<dyn Model>>,
+    /// consolidation 的审核模型（「轻量处理、主力审核」的主力把关）；`None`
+    /// 不跑审核步，consolidation 行为与单步合并一致。配了时合并前先用它
+    /// 审一遍候选条目（滤噪/去重/改写/否决），合并模型只看审定结果。
+    pub review_model: Option<Arc<dyn Model>>,
     /// flush 抽取提示词；`None` 用 [`DEFAULT_FLUSH_PROMPT`]。
     pub flush_prompt: Option<String>,
     /// consolidation 提示词模板（恰好两个 `%d`）；`None` 用默认。
@@ -143,12 +482,20 @@ pub struct MemoryConfig {
     pub flush_trigger: FlushTrigger,
     /// 节流与维护的隔离维度（对齐 Java `MemoryConfig.isolationScope`，默认 User）。
     pub isolation_scope: IsolationScope,
+    /// 全局记忆工作区（用户级 `~/.oxidea/agent`，跨项目）：consolidation 审核
+    /// 分流的 `global` / user-profile 条目写入处；`None` = 不分流，全部按项目
+    /// 层处理（回落安全——宁多勿丢）。
+    pub user_workspace: Option<Arc<WorkspaceManager>>,
+    /// 黑板报存储（与记忆同根的 `.ox/blackboard.json`）：consolidation 时
+    /// conclusion/finding 条目一并进入审核候选；`None` = 不纳入黑板。
+    pub blackboard: Option<crate::blackboard::BlackboardStore>,
 }
 
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             model: None,
+            review_model: None,
             flush_prompt: None,
             consolidation_prompt: None,
             consolidation_max_tokens: DEFAULT_CONSOLIDATION_MAX_TOKENS,
@@ -156,6 +503,8 @@ impl Default for MemoryConfig {
             daily_file_retention_days: DEFAULT_DAILY_FILE_RETENTION_DAYS,
             flush_trigger: FlushTrigger::Always,
             isolation_scope: IsolationScope::User,
+            user_workspace: None,
+            blackboard: None,
         }
     }
 }
@@ -164,6 +513,7 @@ impl std::fmt::Debug for MemoryConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryConfig")
             .field("model", &self.model.as_ref().map(|_| "<dyn Model>"))
+            .field("review_model", &self.review_model.as_ref().map(|_| "<dyn Model>"))
             .field("flush_prompt", &self.flush_prompt.as_ref().map(|p| p.len()))
             .field(
                 "consolidation_prompt",
@@ -174,6 +524,11 @@ impl std::fmt::Debug for MemoryConfig {
             .field("daily_file_retention_days", &self.daily_file_retention_days)
             .field("flush_trigger", &self.flush_trigger)
             .field("isolation_scope", &self.isolation_scope)
+            .field(
+                "user_workspace",
+                &self.user_workspace.as_ref().map(|_| "<workspace>"),
+            )
+            .field("blackboard", &self.blackboard.is_some())
             .finish()
     }
 }
@@ -493,7 +848,14 @@ fn render_tool_result(name: &str, output: &[ContentBlock]) -> String {
 /// store 版（CAS）留到分布式阶段。
 pub struct MemoryConsolidator {
     workspace: Arc<WorkspaceManager>,
+    /// 全局记忆工作区（用户级 `~/.oxidea/agent`）：审核分流的 global / 用户档案
+    /// 条目写入处；`None` = 不分流，全部按项目层处理。
+    user_workspace: Option<Arc<WorkspaceManager>>,
+    /// 黑板报存储：conclusion/finding 条目并入审核候选；`None` = 不纳入黑板。
+    blackboard: Option<crate::blackboard::BlackboardStore>,
     model: Arc<dyn Model>,
+    /// 审核门（主力把关）；`None` = 单步合并（无审核）。
+    review_model: Option<Arc<dyn Model>>,
     consolidation_prompt: String,
     max_memory_tokens: usize,
 }
@@ -517,7 +879,10 @@ impl MemoryConsolidator {
         let prompt = consolidation_prompt.into();
         Self {
             workspace,
+            user_workspace: None,
+            blackboard: None,
             model,
+            review_model: None,
             consolidation_prompt: if prompt.is_empty() {
                 DEFAULT_CONSOLIDATION_PROMPT.to_string()
             } else {
@@ -527,17 +892,129 @@ impl MemoryConsolidator {
         }
     }
 
+    /// 带审核门的构造（「轻量处理、主力审核」）：`review_model` 在合并前把
+    /// 候选条目审一遍（滤噪/去重/改写/否决），合并模型只看审定结果；`None`
+    /// 退回无审核的单步合并。
+    pub fn with_review(
+        workspace: Arc<WorkspaceManager>,
+        model: Arc<dyn Model>,
+        review_model: Option<Arc<dyn Model>>,
+        consolidation_prompt: impl Into<String>,
+        max_memory_tokens: usize,
+    ) -> Self {
+        Self {
+            review_model,
+            ..Self::with_options(workspace, model, consolidation_prompt, max_memory_tokens)
+        }
+    }
+
+    /// 挂上全局记忆工作区（`~/.oxidea/agent`）：审核分流的 global / 用户档案
+    /// 条目写入处；不挂则全部按项目层处理。
+    pub fn with_user_workspace(mut self, ws: Arc<WorkspaceManager>) -> Self {
+        self.user_workspace = Some(ws);
+        self
+    }
+
+    /// 挂上黑板报存储：conclusion/finding 条目并入审核候选；不挂则不纳入。
+    pub fn with_blackboard(mut self, store: crate::blackboard::BlackboardStore) -> Self {
+        self.blackboard = Some(store);
+        self
+    }
+
     /// 运行合并：无新每日条目时直接返回。
     pub async fn consolidate(&self, rc: &RuntimeContext) -> Result<()> {
         let watermark = self.read_watermark(rc).await;
         let run_start = now_iso8601();
 
         let current_memory = self.workspace.read_memory_md(rc).await;
-        let daily_entries = self.read_daily_entries(rc, &watermark).await;
+        let mut daily_entries = self.read_daily_entries(rc, &watermark).await;
+        // 黑板候选（conclusion/finding）：与台账条目并入审核输入——结论统一
+        // 流进档案柜，黑板保持「现场信号」定位（策展后的结论由审核收编/淘汰）。
+        if let Some(store) = &self.blackboard {
+            if let Some(board) = blackboard_candidates(store, 20) {
+                daily_entries.push_str(
+                    "\n\nBlackboard conclusions (agent-registered findings worth curating):\n",
+                );
+                daily_entries.push_str(&board);
+            }
+        }
 
         if daily_entries.trim().is_empty() {
             return Ok(());
         }
+
+        // 审核门（「轻量处理、主力审核」）：review_model 配了才跑——主力把候选
+        // 条目按「类型 × 作用域」审一遍（滤噪/去重/改写/否决/分流）。审核失败
+        // 回落原始条目（宁多勿丢）；NO_REPLY = 全部否决：MEMORY.md 不动，只
+        // 推进 watermark（台账只追加不删除，误杀的条目可人工捞回）。
+        let sections = match self.review_model.as_ref() {
+            None => ReviewSections {
+                global: None,
+                user: None,
+                project: Some(daily_entries.clone()),
+                knowledge: Vec::new(),
+            },
+            Some(review) => {
+                match self.review_entries(rc, review, &current_memory, &daily_entries).await {
+                    Ok(sections) => sections,
+                    Err(error) => {
+                        eprintln!(
+                            "[memory-consolidate] review failed, merging raw entries: {error}"
+                        );
+                        ReviewSections {
+                            global: None,
+                            user: None,
+                            project: Some(daily_entries.clone()),
+                            knowledge: Vec::new(),
+                        }
+                    }
+                }
+            }
+        };
+
+        // 全局分流：global / 用户档案段追加写入全局层（超限跳过该段——条目仍
+        // 在台账，宁多勿丢；腾挪待 memory_edit 或人工）。未挂全局层时回落进
+        // 项目合并流，条目不丢。
+        if let Some(ws) = &self.user_workspace {
+            if let Err(error) = self.append_global_sections(rc, ws, &sections).await {
+                eprintln!("[memory-consolidate] global append failed: {error}");
+            }
+        }
+
+        // 知识库分流：KNOWLEDGE 段按 TOPIC 归档项目 knowledge/（策展时语义
+        // 归类，追加式条目 + _index.md 重建）。写入失败不中断合并——条目
+        // 仍在台账，宁多勿丢。
+        for entry in &sections.knowledge {
+            match write_knowledge_entry(self.workspace.root(), &entry.topic, &entry.content) {
+                Ok(path) => eprintln!("[memory-consolidate] knowledge archived: {path}"),
+                Err(error) => {
+                    eprintln!("[memory-consolidate] knowledge write failed: {error}")
+                }
+            }
+        }
+
+        let mut project_entries = sections.project.clone().unwrap_or_default();
+        if self.user_workspace.is_none() {
+            if let Some(g) = &sections.global {
+                project_entries.push_str(&format!(
+                    "\n\nGlobal-scope entries (no global store configured; merged into project):\n{g}"
+                ));
+            }
+            if let Some(u) = &sections.user {
+                project_entries.push_str(&format!(
+                    "\n\nUser-profile entries (no global store configured; merged into project):\n{u}"
+                ));
+            }
+        }
+        if project_entries.trim().is_empty() {
+            // 全部否决或全部晋升全局：MEMORY.md 不动，只推进 watermark。
+            return self
+                .workspace
+                .write_utf8_workspace_relative(rc, CONSOLIDATION_STATE_FILE, &run_start)
+                .await
+                .map_err(Error::Other);
+        }
+        let reviewed = project_entries;
 
         let max_chars = self.max_memory_tokens * 4;
         let system_prompt = format_prompt_two_ints(
@@ -557,7 +1034,7 @@ impl MemoryConsolidator {
             user_content.push_str(&format!(" (since {watermark})"));
         }
         user_content.push_str(":\n");
-        user_content.push_str(&daily_entries);
+        user_content.push_str(&reviewed);
 
         let messages = vec![
             Msg::system("memory", &system_prompt),
@@ -582,6 +1059,92 @@ impl MemoryConsolidator {
             .write_utf8_workspace_relative(rc, CONSOLIDATION_STATE_FILE, &run_start)
             .await
             .map_err(Error::Other)
+    }
+
+    /// 主力审核门：把候选条目连同三层档案现状（项目 MEMORY.md + 全局
+    /// MEMORY.md + USER.md）交给审核模型，按「类型 × 作用域」三段返回审定
+    /// 结果；全空 = 全部否决（`NO_REPLY` 或空响应）。
+    async fn review_entries(
+        &self,
+        _rc: &RuntimeContext,
+        review: &Arc<dyn Model>,
+        current_memory: &str,
+        daily_entries: &str,
+    ) -> Result<ReviewSections> {
+        // 全局两层现状（未挂全局层给空串占位——审核模型据此消解/去重）。
+        let (global_md, user_md) = match &self.user_workspace {
+            Some(ws) => (
+                std::fs::read_to_string(ws.root().join("MEMORY.md")).unwrap_or_default(),
+                std::fs::read_to_string(ws.root().join("USER.md")).unwrap_or_default(),
+            ),
+            None => (String::new(), String::new()),
+        };
+        let section = |title: &str, body: &str| {
+            if body.trim().is_empty() {
+                format!("{title}\n(empty)")
+            } else {
+                format!("{title}\n{body}")
+            }
+        };
+        let mut user_content = section("Current project MEMORY.md:", current_memory);
+        user_content.push_str("\n\n");
+        user_content.push_str(&section("Current global MEMORY.md:", &global_md));
+        user_content.push_str("\n\n");
+        user_content.push_str(&section("Current USER.md:", &user_md));
+        user_content.push_str("\n\nCandidate entries:\n");
+        user_content.push_str(daily_entries);
+        let response = review
+            .call(ChatRequest {
+                messages: vec![
+                    Msg::system("memory", DEFAULT_REVIEW_PROMPT),
+                    Msg::user("memory", user_content),
+                ],
+                options: GenerateOptions::default(),
+            })
+            .await?;
+        Ok(parse_review_sections(&render_text_blocks(&response)))
+    }
+
+    /// 审核分流的全局写入：global 段追加全局 MEMORY.md、user 段追加 USER.md。
+    /// 两文件与注入预算同款字符硬上限，超限跳过该段（条目仍在台账，宁多勿丢；
+    /// 腾挪待 memory_edit 或人工）。全局层不写台账（无 flush 流）。
+    async fn append_global_sections(
+        &self,
+        rc: &RuntimeContext,
+        ws: &WorkspaceManager,
+        sections: &ReviewSections,
+    ) -> Result<()> {
+        const USER_PROFILE_LIMIT: usize = crate::agent::USER_PROFILE_INJECT_CHARS;
+        let global_limit = crate::agent::GLOBAL_MEMORY_INJECT_CHARS;
+        if let Some(entries) = &sections.global {
+            let existing = std::fs::read_to_string(ws.root().join("MEMORY.md")).unwrap_or_default();
+            let used = existing.trim().chars().count();
+            let incoming = entries.chars().count();
+            if used + incoming + 2 > global_limit {
+                eprintln!(
+                    "[memory-consolidate] global MEMORY.md at capacity ({used}/{global_limit}); skipping global append"
+                );
+            } else {
+                ws.append_utf8_workspace_relative(rc, "MEMORY.md", &format!("\n{entries}\n"))
+                    .await
+                    .map_err(Error::Other)?;
+            }
+        }
+        if let Some(entries) = &sections.user {
+            let existing = std::fs::read_to_string(ws.root().join("USER.md")).unwrap_or_default();
+            let used = existing.trim().chars().count();
+            let incoming = entries.chars().count();
+            if used + incoming + 2 > USER_PROFILE_LIMIT {
+                eprintln!(
+                    "[memory-consolidate] USER.md at capacity ({used}/{USER_PROFILE_LIMIT}); skipping user-profile append"
+                );
+            } else {
+                ws.append_utf8_workspace_relative(rc, "USER.md", &format!("\n{entries}\n"))
+                    .await
+                    .map_err(Error::Other)?;
+            }
+        }
+        Ok(())
     }
 
     /// 读取上次合并时刻；无记录/解析失败按 EPOCH 处理（首次全量合并）。
@@ -747,7 +1310,15 @@ mod tests {
                 .into_iter()
                 .map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())),
         ));
-        Arc::new(WorkspaceManager::with_filesystem("test-ws", fs))
+        // 根用进程唯一 temp 路径：write_knowledge_entry 走 std::fs 直写（不经过
+        // filesystem 层），"test-ws" 相对根会把知识残留落进仓库目录。
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "agentscope-memws-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        Arc::new(WorkspaceManager::with_filesystem(root, fs))
     }
 
     // ---------- MemoryConfig ----------
@@ -982,6 +1553,253 @@ mod tests {
         // 只有状态文件 → 无新条目 → no-op。
         assert!(
             ws.read_managed_workspace_file_utf8(&rc, MEMORY_MD)
+                .await
+                .trim()
+                .is_empty()
+        );
+    }
+
+    // ---------- 审核分流（阶段 B：类型 × 作用域） ----------
+
+    #[test]
+    fn parse_review_sections_extracts_three_scopes() {
+        let text = "<GLOBAL_MEMORY>\n- 先探测通道再推送\n</GLOBAL_MEMORY>\n\n<USER_PROFILE>\n- 🔒 密钥不落盘\n- 用户偏好简洁汇报\n</USER_PROFILE>\n\n<PROJECT_MEMORY>\n- ox-idea 不在 rust-analyzer 范围\n</PROJECT_MEMORY>";
+        let s = parse_review_sections(text);
+        assert_eq!(s.global.as_deref(), Some("- 先探测通道再推送"));
+        let user = s.user.as_deref().unwrap();
+        assert!(user.contains("🔒 密钥不落盘"), "🔒 标记应保留: {user}");
+        assert!(user.contains("简洁汇报"));
+        assert_eq!(s.project.as_deref(), Some("- ox-idea 不在 rust-analyzer 范围"));
+    }
+
+    #[test]
+    fn parse_review_sections_bare_output_falls_back_to_project() {
+        // 模型不守协议的裸输出 → 全部归项目段（回落安全，宁多勿丢）。
+        let s = parse_review_sections("- 裸输出没有标签");
+        assert_eq!(s.project.as_deref(), Some("- 裸输出没有标签"));
+        assert!(s.global.is_none() && s.user.is_none());
+    }
+
+    #[test]
+    fn parse_review_sections_no_reply_is_empty() {
+        assert!(parse_review_sections("NO_REPLY").is_empty());
+        assert!(parse_review_sections("   \n").is_empty());
+    }
+
+    #[test]
+    fn parse_review_sections_unterminated_tag_keeps_body() {
+        // 未闭合标签的段体保留；标签外文本回落 project。
+        let s = parse_review_sections("前置文本\n<USER_PROFILE>\n- 偏好条目");
+        assert!(s.user.as_deref().unwrap().contains("偏好条目"));
+        assert!(s.project.as_deref().unwrap().contains("前置文本"));
+    }
+
+    #[test]
+    fn parse_review_sections_knowledge_entries_parsed() {
+        let text = "<KNOWLEDGE>\nTOPIC: build-verification\nCONTENT: 构建验证命令链与退出码约定\n\nTOPIC: Domain Terms\nCONTENT: rustfmt 用 style edition 2024\n</KNOWLEDGE>";
+        let s = parse_review_sections(text);
+        assert_eq!(s.knowledge.len(), 2, "两条知识: {:?}", s.knowledge);
+        assert_eq!(s.knowledge[0].topic, "build-verification");
+        assert!(s.knowledge[0].content.contains("退出码约定"));
+        assert_eq!(s.knowledge[1].topic, "Domain Terms");
+        assert!(s.knowledge[1].content.contains("style edition 2024"));
+    }
+
+    #[test]
+    fn parse_review_sections_knowledge_without_content_prefix_keeps_lines() {
+        // 无 CONTENT: 前缀的正文行同样收进 content；空 topic/空正文剔除。
+        let text = "<KNOWLEDGE>\nTOPIC: workflow\n第一步先看现场\n第二步再动手\n\nTOPIC:   \nCONTENT: 空主题丢弃\n</KNOWLEDGE>";
+        let s = parse_review_sections(text);
+        assert_eq!(s.knowledge.len(), 1, "空 topic 剔除: {:?}", s.knowledge);
+        assert_eq!(s.knowledge[0].topic, "workflow");
+        assert!(s.knowledge[0].content.contains("第一步"), "{:?}", s.knowledge[0]);
+        assert!(s.knowledge[0].content.contains("第二步"));
+    }
+
+    #[test]
+    fn blackboard_candidates_pulls_conclusions_and_findings() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentscope-membb-{}-blackboard-candidates",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blackboard.json");
+        let _ = std::fs::remove_file(&path);
+        let store = crate::blackboard::BlackboardStore::new(&path);
+        store.append("note", "a", "过程性 note").unwrap();
+        store.append("conclusion", "a", "结论甲").unwrap();
+        store.append("risk", "a", "风险条目").unwrap();
+        store.append("finding", "b", "发现乙").unwrap();
+        let out = blackboard_candidates(&store, 20).unwrap();
+        assert!(out.contains("结论甲"), "{out}");
+        assert!(out.contains("发现乙"), "{out}");
+        assert!(!out.contains("过程性 note"), "note 不进候选: {out}");
+        assert!(!out.contains("风险条目"), "risk 不进候选: {out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sanitize_knowledge_topic_folds_illegal_chars() {
+        assert_eq!(sanitize_knowledge_topic("Build Verification!"), "build-verification");
+        // 中文与非 [a-z0-9-] 字符折叠为 -，去首尾 - 后为空 → misc。
+        assert_eq!(sanitize_knowledge_topic("领域 术语"), "misc");
+        assert_eq!(sanitize_knowledge_topic(""), "misc");
+        assert_eq!(sanitize_knowledge_topic("--x--"), "x");
+        assert_eq!(sanitize_knowledge_topic("a_b.c"), "a-b-c");
+    }
+
+    #[test]
+    fn knowledge_entry_write_appends_and_rebuilds_index() {
+        // write_knowledge_entry 的 root 语义 = workspace root（内部 join knowledge/）。
+        let dir = std::env::temp_dir().join(format!(
+            "agentscope-membb-{}-knowledge",
+            std::process::id()
+        ));
+        let knowledge = dir.join("knowledge");
+        std::fs::create_dir_all(&knowledge).unwrap();
+        write_knowledge_entry(&dir, "Build Verification", "第一次条目").unwrap();
+        write_knowledge_entry(&dir, "build-verification", "第二次条目").unwrap();
+        write_knowledge_entry(&dir, "domain", "领域知识条目").unwrap();
+        let file = std::fs::read_to_string(knowledge.join("build-verification.md")).unwrap();
+        assert!(
+            file.contains("第一次条目") && file.contains("第二次条目"),
+            "同 topic 应追加到同一文件: {file}"
+        );
+        assert!(file.contains("## "), "条目应带日期头: {file}");
+        let index = std::fs::read_to_string(knowledge.join("_index.md")).unwrap();
+        assert!(
+            index.contains("build-verification") && index.contains("domain"),
+            "索引两行: {index}"
+        );
+        assert!(index.contains("第一次条目"), "索引摘要取首条目: {index}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn consolidate_routes_review_sections_to_global_and_project() {
+        let ws = memory_workspace(vec![
+            ("MEMORY.md", "# Existing"),
+            ("memory/2026-01-01.md", "- 项目决策：rustfmt 用 style edition 2024"),
+        ]);
+        let user_ws = memory_workspace(vec![]);
+        let review = MockModel::new(vec![ChatResponse::from_text(
+            "<GLOBAL_MEMORY>\n- 方法论：cargo test 单 crate 跑\n</GLOBAL_MEMORY>\n\n<USER_PROFILE>\n- 用户偏好简洁汇报\n</USER_PROFILE>\n\n<PROJECT_MEMORY>\n- 项目决策：rustfmt 用 style edition 2024\n</PROJECT_MEMORY>",
+        )]);
+        let merge = MockModel::new(vec![ChatResponse::from_text(
+            "# Existing\n- 项目决策：rustfmt 用 style edition 2024",
+        )]);
+        let consolidator = MemoryConsolidator::with_review(
+            Arc::clone(&ws),
+            merge,
+            Some(review),
+            DEFAULT_CONSOLIDATION_PROMPT.to_string(),
+            4_000,
+        )
+        .with_user_workspace(Arc::clone(&user_ws));
+        let rc = RuntimeContext::new();
+        consolidator.consolidate(&rc).await.unwrap();
+        // 全局层两文件各收一段。
+        assert!(
+            user_ws
+                .read_managed_workspace_file_utf8(&rc, "MEMORY.md")
+                .await
+                .contains("cargo test 单 crate"),
+            "global 段应写入全局 MEMORY.md"
+        );
+        assert!(
+            user_ws
+                .read_managed_workspace_file_utf8(&rc, "USER.md")
+                .await
+                .contains("简洁汇报"),
+            "user 段应写入 USER.md"
+        );
+        // 项目层走合并流。
+        let project_md = ws.read_managed_workspace_file_utf8(&rc, MEMORY_MD).await;
+        assert!(
+            project_md.contains("项目决策：rustfmt"),
+            "项目层应走合并流: [{project_md}]"
+        );
+    }
+
+    #[tokio::test]
+    async fn consolidate_routes_knowledge_to_project_archive() {
+        let ws = memory_workspace(vec![
+            ("MEMORY.md", "# Existing"),
+            ("memory/2026-01-01.md", "- 台账条目"),
+        ]);
+        let review = MockModel::new(vec![ChatResponse::from_text(
+            "<KNOWLEDGE>\nTOPIC: build-verification\nCONTENT: 构建验证先 cargo test 单 crate 再全量\n</KNOWLEDGE>",
+        )]);
+        let merge = MockModel::new(vec![ChatResponse::from_text("# Existing\n- 台账条目")]);
+        let consolidator = MemoryConsolidator::with_review(
+            Arc::clone(&ws),
+            merge,
+            Some(review),
+            DEFAULT_CONSOLIDATION_PROMPT.to_string(),
+            4_000,
+        );
+        let rc = RuntimeContext::new();
+        consolidator.consolidate(&rc).await.unwrap();
+        let entry = std::fs::read_to_string(ws.root().join("knowledge/build-verification.md"))
+            .expect("知识文件应落盘");
+        assert!(entry.contains("构建验证"), "条目正文: {entry}");
+        assert!(entry.contains("## "), "条目应带日期头: {entry}");
+        let index = std::fs::read_to_string(ws.root().join("knowledge/_index.md"))
+            .expect("_index 应重建");
+        assert!(index.contains("build-verification"), "_index 应含主题: {index}");
+    }
+
+    #[tokio::test]
+    async fn consolidate_without_user_workspace_falls_back_to_project() {
+        let ws = memory_workspace(vec![
+            ("MEMORY.md", "# Existing"),
+            ("memory/2026-01-01.md", "- 台账条目"),
+        ]);
+        let review = MockModel::new(vec![ChatResponse::from_text(
+            "<GLOBAL_MEMORY>\n- 全局方法论条目\n</GLOBAL_MEMORY>",
+        )]);
+        let merge = MockModel::new(vec![ChatResponse::from_text("# Existing\n- 全局方法论条目")]);
+        let consolidator = MemoryConsolidator::with_review(
+            Arc::clone(&ws),
+            merge,
+            Some(review),
+            DEFAULT_CONSOLIDATION_PROMPT.to_string(),
+            4_000,
+        );
+        let rc = RuntimeContext::new();
+        consolidator.consolidate(&rc).await.unwrap();
+        // 未挂全局层：global 段回落进项目合并流（宁多勿丢），不丢失。
+        assert!(
+            ws.read_managed_workspace_file_utf8(&rc, MEMORY_MD)
+                .await
+                .contains("全局方法论条目")
+        );
+    }
+
+    #[tokio::test]
+    async fn consolidate_no_reply_keeps_memory_and_advances_watermark() {
+        let ws = memory_workspace(vec![
+            ("MEMORY.md", "# Existing"),
+            ("memory/2026-01-01.md", "- 噪声条目"),
+        ]);
+        let review = MockModel::new(vec![ChatResponse::from_text("NO_REPLY")]);
+        let merge = MockModel::new(vec![]); // 队列空 = 不应被调用（被调用即 Err）
+        let consolidator = MemoryConsolidator::with_review(
+            Arc::clone(&ws),
+            merge,
+            Some(review),
+            DEFAULT_CONSOLIDATION_PROMPT.to_string(),
+            4_000,
+        );
+        let rc = RuntimeContext::new();
+        consolidator.consolidate(&rc).await.unwrap();
+        // 全部否决：MEMORY.md 不动，watermark 照推进（误杀可人工捞回）。
+        assert_eq!(
+            ws.read_managed_workspace_file_utf8(&rc, MEMORY_MD).await,
+            "# Existing"
+        );
+        assert!(
+            !ws.read_managed_workspace_file_utf8(&rc, CONSOLIDATION_STATE_FILE)
                 .await
                 .trim()
                 .is_empty()

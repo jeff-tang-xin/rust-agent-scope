@@ -47,6 +47,10 @@ pub struct OxHostContext {
     /// 记忆工作区锚点（`<项目根>/.oxidea/agent`，与 memory_save 工具同根，跨
     /// worktree 共享项目记忆）；`None` 时该会话不接记忆管线。
     pub memory_root: Option<std::path::PathBuf>,
+    /// 全局记忆锚点（用户级 `~/.oxidea/agent`，跨项目共享）：注入 USER.md +
+    /// 全局 MEMORY.md，memory_save 的 `scope: "global"` 写到这里。未命中项目
+    /// 的会话也应提供（跨项目常识随处可用）；`None` 时该会话不接全局层。
+    pub user_memory_root: Option<std::path::PathBuf>,
     /// 项目环境简报（宿主预计算：语言/构建系统/可跑配置清单），拼进系统提示词——
     /// agent 开局即知「这是什么项目、有哪些牌可打」，不必拿目录树瞎摸。
     /// `None` 时该节省略（独立 stdio 进程或未命中项目）。
@@ -76,6 +80,14 @@ pub fn set_ox_tool_provider(provider: OxToolProvider) {
 /// 历史会写进别人的目录导致重载断言偶现失败。
 pub static OX_PROVIDER_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// 全局记忆锚兜底（独立 stdio 进程无宿主时）：USERPROFILE/HOME 下的
+/// `~/.oxidea/agent`（std-only，不引 dirs 依赖）。生产路径由 ide-host 注入。
+fn fallback_user_memory_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| std::path::PathBuf::from(home).join(".oxidea").join("agent"))
+}
+
 /// 装配 agent 时取用：未注册或调用失败都返回空上下文，agent 优雅降级为文件 + shell 工具。
 ///
 /// 记忆锚点兜底：宿主未注册 provider（独立 stdio 进程）或 provider 未命中项目时，
@@ -98,6 +110,7 @@ pub(crate) fn ox_context_for(cwd: &Path) -> OxHostContext {
         .unwrap_or(OxHostContext {
             tools: Vec::new(),
             memory_root: Some(fallback_root),
+            user_memory_root: fallback_user_memory_root(),
             project_brief: None,
             ide_snapshot: None,
         })

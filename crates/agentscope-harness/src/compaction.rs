@@ -45,6 +45,10 @@ use crate::memory::{MemoryFlushManager, COMPACTION_SUMMARY_MSG_NAME};
 /// 模型窗口未知时的触发预算回落值（对齐 Java `FALLBACK_TRIGGER_TOKENS`）。
 pub const FALLBACK_TRIGGER_TOKENS: usize = 160_000;
 
+/// 压缩恢复包消息的固定 name：与摘要消息同款识别机制。每次压缩**替换**旧的
+/// 恢复包（不累积——旧包随压缩移除，新包携带最新黑板结论与自查引导）。
+pub const RECOVERY_MSG_NAME: &str = "compaction-recovery";
+
 // ---------------------------------------------------------------------------
 // token 估算（对齐 Java `TokenCounterUtil`）
 // ---------------------------------------------------------------------------
@@ -119,8 +123,8 @@ The conversation history below will be replaced with the context you extract in 
 
 Structure your summary using these sections (populate each or write "None"):
 
-## SESSION INTENT
-What is the user's primary goal or request?
+## SESSION INTENT (anchor — copy verbatim)
+The user's task statement, acceptance criteria, and explicit exclusions, quoted VERBATIM from the user's own messages. Do not paraphrase, do not summarize, do not shorten: this section is the anchor that survives every compaction unchanged. In later compactions merge in new user statements verbatim; never rewrite earlier anchor text.
 
 ## USER PREFERENCES AND CORRECTIONS
 Preferences, feedback, and corrections the user expressed, and how they changed the direction of the work.
@@ -1126,6 +1130,31 @@ the user anew, and do not mention the summarization.\n\n<summary>\n{summary}\n</
     msg
 }
 
+/// 压缩恢复包：每次压缩提交后注入的 synthetic 消息（name = [`RECOVERY_MSG_NAME`]）。
+///
+/// 蓝本 §7 的「压缩恢复包 + 强制自查节点」：压缩是缓存断点，恢复包在这里
+/// 刷新工作现场——黑板最近结论（conclusion/finding ≤5 条，跨会话信号，压缩
+/// 摘要只覆盖本会话）+ 对照目标锚的自查引导。黑板未配置时只有引导文本。
+fn build_recovery_message(blackboard: Option<&crate::blackboard::BlackboardStore>) -> Msg {
+    let mut body = String::from(
+        "<compaction-recovery>\n上下文刚被压缩。继续之前：\n\
+         1. 对照摘要头部的任务锚（SESSION INTENT 逐字段）自查当前步骤仍在服务原目标（可调 self_review）；\n\
+         2. 半途的编辑/未跑的验证先核对现场再重做，不要凭记忆重放；\n\
+         3. 黑板（blackboard_read）里有跨会话的最新现场结论。\n",
+    );
+    if let Some(store) = blackboard {
+        if let Some(board) = crate::memory::blackboard_candidates(store, 5) {
+            body.push_str("\n黑板最近结论（最新在前）：\n");
+            body.push_str(&board);
+            body.push('\n');
+        }
+    }
+    body.push_str("</compaction-recovery>");
+    let mut msg = Msg::user(RECOVERY_MSG_NAME, body);
+    msg.metadata = Some(json!({ "context.recovery_version": 1 }));
+    msg
+}
+
 fn stable_hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1171,6 +1200,7 @@ pub(crate) async fn compact_in_state(
     window: usize,
     forced: bool,
     sink: Option<&agentscope_core::agent::EventSink>,
+    blackboard: Option<&crate::blackboard::BlackboardStore>,
 ) -> Result<Option<String>, agentscope_core::Error> {
     let snapshot: Vec<Msg> = state
         .lock()
@@ -1211,8 +1241,19 @@ pub(crate) async fn compact_in_state(
             let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
             // canCommit：仅当 context 未被并发改动（对齐 Java prepare 的 equals 检查）
             if guard.context == snapshot {
-                let mut next = prefix;
-                next.extend(compacted);
+                // 恢复包：压缩是缓存断点，此时刷新工作现场（黑板结论 + 自查
+                // 引导）。旧恢复包（上次压缩注入的）随之移除——替换不累积。
+                let recovery = build_recovery_message(blackboard);
+                let mut next: Vec<Msg> = prefix
+                    .into_iter()
+                    .filter(|m| m.name != RECOVERY_MSG_NAME)
+                    .collect();
+                next.extend(
+                    compacted
+                        .into_iter()
+                        .filter(|m| m.name != RECOVERY_MSG_NAME),
+                );
+                next.push(recovery);
                 guard.context = next;
                 Ok(Some(format!("{merged} 条消息合并为 1 条摘要")))
             } else {
@@ -1883,15 +1924,121 @@ mod tests {
         };
         let state = state_with((0..6).map(|i| user_msg(&format!("message {i}"))).collect());
         let rc = RuntimeContext::new();
-        let detail = compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None)
+        let detail = compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None, None)
             .await
             .unwrap();
         let guard = state.lock().unwrap();
-        assert_eq!(guard.context.len(), 2);
+        // 恢复包（蓝本 §7）：摘要 + tail + 恢复包。
+        assert_eq!(guard.context.len(), 3);
         assert_eq!(guard.context[0].name, COMPACTION_SUMMARY_MSG_NAME);
         assert_eq!(guard.context[1].text(), "message 5");
         // 压缩说明回执：6 条对话，摘要 1 条 + 保留 1 条 → 5 条合并。
         assert_eq!(detail.as_deref(), Some("5 条消息合并为 1 条摘要"));
+    }
+
+    // ---- 压缩恢复包（蓝本 §7：任务锚逐字保留 + 恢复包 + 强制自查） ----
+
+    #[test]
+    fn summary_prompt_requires_verbatim_anchor() {
+        // 任务锚逐字保留：SESSION INTENT 段必须 verbatim 引用用户原话，
+        // 后续压缩只合并不改写——防漂移的根基。
+        let prompt = DEFAULT_SUMMARY_PROMPT;
+        assert!(prompt.contains("SESSION INTENT (anchor — copy verbatim)"));
+        assert!(prompt.contains("quoted VERBATIM from the user's own messages"));
+        assert!(prompt.contains("never rewrite earlier anchor text"));
+    }
+
+    #[test]
+    fn recovery_message_includes_blackboard_conclusions_and_guide() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentscope-recovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::blackboard::BlackboardStore::new(dir.join("blackboard.json"));
+        store.append("note", "a", "过程性 note").unwrap();
+        store.append("conclusion", "a", "阶段 C 知识库完成").unwrap();
+        let msg = build_recovery_message(Some(&store));
+        assert_eq!(msg.name, RECOVERY_MSG_NAME);
+        let text = msg.text();
+        assert!(text.contains("<compaction-recovery>"));
+        assert!(text.contains("自查"), "应有强制自查引导: {text}");
+        assert!(text.contains("阶段 C 知识库完成"), "应含黑板结论: {text}");
+        assert!(!text.contains("过程性 note"), "note 不进恢复包: {text}");
+        // 无黑板：只有引导文本，不 panic。
+        let bare = build_recovery_message(None);
+        assert!(bare.text().contains("自查"));
+        assert!(!bare.text().contains("黑板最近结论"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compact_in_state_injects_and_replaces_recovery_package() {
+        // 第一次压缩注入恢复包；第二次压缩旧包被替换（不累积），新包携带最新黑板。
+        let model = MockModel::new(vec![
+            ChatResponse::from_text("## SESSION INTENT\nFirst goal."),
+            ChatResponse::from_text("## SESSION INTENT\nSecond goal."),
+        ]);
+        let compactor = ConversationCompactor::new(model.clone(), flush_manager(model.clone()));
+        let config = CompactionConfig {
+            trigger_messages: 4,
+            keep_tokens: Some(15),
+            flush_before_compact: false,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "agentscope-recovery-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::blackboard::BlackboardStore::new(dir.join("blackboard.json"));
+        store.append("conclusion", "a", "第一轮结论").unwrap();
+
+        let state = state_with((0..6).map(|i| user_msg(&format!("message {i}"))).collect());
+        let rc = RuntimeContext::new();
+        compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None, Some(&store))
+            .await
+            .unwrap()
+            .expect("第一次应触发压缩");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.context.len(), 3, "摘要 + tail + 恢复包");
+            let last = guard.context.last().unwrap();
+            assert_eq!(last.name, RECOVERY_MSG_NAME);
+            assert!(last.text().contains("第一轮结论"));
+        }
+
+        // 第二次压缩：再塞 6 条对话（旧摘要 + 恢复包在 prefix 侧不参与压缩）。
+        {
+            let mut guard = state.lock().unwrap();
+            for i in 0..6 {
+                guard.context.push(user_msg(&format!("more {i}")));
+            }
+        }
+        store.append("conclusion", "a", "第二轮结论").unwrap();
+        compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None, Some(&store))
+            .await
+            .unwrap()
+            .expect("第二次应触发压缩");
+        {
+            let guard = state.lock().unwrap();
+            let recoveries: Vec<&Msg> = guard
+                .context
+                .iter()
+                .filter(|m| m.name == RECOVERY_MSG_NAME)
+                .collect();
+            assert_eq!(recoveries.len(), 1, "恢复包替换不累积");
+            let text = recoveries[0].text();
+            assert!(
+                text.contains("第二轮结论") && text.contains("第一轮结论"),
+                "5 条窗口内两轮结论都在: {text}"
+            );
+            // 最新在前：第二轮结论排在第一轮之前（list 语义）。
+            let first_pos = text.find("第一轮结论").unwrap();
+            let second_pos = text.find("第二轮结论").unwrap();
+            assert!(second_pos < first_pos, "最新结论应排在最前: {text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1908,11 +2055,12 @@ mod tests {
         };
         let state = state_with((0..6).map(|i| user_msg(&format!("message {i}"))).collect());
         let rc = RuntimeContext::new();
-        let detail = compact_in_state(&rc, &compactor, &config, &state, 100_000, true, None)
+        let detail = compact_in_state(&rc, &compactor, &config, &state, 100_000, true, None, None)
             .await
             .unwrap();
         let guard = state.lock().unwrap();
-        assert_eq!(guard.context.len(), 2);
+        // 恢复包：摘要 + tail + 恢复包。
+        assert_eq!(guard.context.len(), 3);
         assert_eq!(guard.context[0].name, COMPACTION_SUMMARY_MSG_NAME);
         assert!(guard.context[0].text().contains("Forced goal."));
         assert_eq!(guard.context[1].text(), "message 5");
@@ -1930,7 +2078,7 @@ mod tests {
         };
         let state = state_with(vec![user_msg("a"), user_msg("b")]);
         let rc = RuntimeContext::new();
-        let detail = compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None)
+        let detail = compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None, None)
             .await
             .unwrap();
         assert_eq!(state.lock().unwrap().context.len(), 2);
@@ -1952,7 +2100,7 @@ mod tests {
         let state = state_with((0..6).map(|i| user_msg(&format!("message {i}"))).collect());
         let rc = RuntimeContext::new();
         // 第一次手动压缩（forced）。
-        let first = compact_in_state(&rc, &compactor, &config, &state, 100_000, true, None)
+        let first = compact_in_state(&rc, &compactor, &config, &state, 100_000, true, None, None)
             .await
             .unwrap();
         assert!(first.is_some());
@@ -1967,7 +2115,7 @@ mod tests {
             ));
         }
         // 第二次手动压缩。
-        let second = compact_in_state(&rc, &compactor, &config, &state, 100_000, true, None)
+        let second = compact_in_state(&rc, &compactor, &config, &state, 100_000, true, None, None)
             .await
             .unwrap();
         assert!(second.is_some());
@@ -1983,7 +2131,8 @@ mod tests {
             "第二次摘要输入必须含介入消息: {second_prompt}"
         );
         let guard = state.lock().unwrap();
-        assert_eq!(guard.context.len(), 2);
+        // 恢复包：摘要 + tail + 恢复包。
+        assert_eq!(guard.context.len(), 3);
         assert!(guard.context[0].text().contains("Second generation."));
         assert_eq!(guard.context[1].text(), "好的，改用方案B。");
     }
@@ -2004,7 +2153,7 @@ mod tests {
         let state = state_with((0..6).map(|i| user_msg(&format!("message {i}"))).collect());
         let rc = RuntimeContext::new();
         let result =
-            compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None).await;
+            compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None, None).await;
         assert!(result.is_err(), "摘要模型失败必须向上传播: {result:?}");
         // 失败不改动上下文（保持原样，等待下次重试或手动处理）。
         assert_eq!(state.lock().unwrap().context.len(), 6);
@@ -2022,18 +2171,19 @@ mod tests {
         let config = CompactionConfig { flush_before_compact: false, ..Default::default() };
         let state = state_with((0..60).map(|i| user_msg(&format!("message {i}"))).collect());
         let rc = RuntimeContext::new();
-        let first = compact_in_state(&rc, &compactor, &config, &state, 100_000, true, None)
+        let first = compact_in_state(&rc, &compactor, &config, &state, 100_000, true, None, None)
             .await
             .unwrap();
         assert!(first.is_some());
-        assert_eq!(state.lock().unwrap().context.len(), 2);
+        // 恢复包：摘要 + tail + 恢复包。
+        assert_eq!(state.lock().unwrap().context.len(), 3);
         // 用户输入 3 个字符的新消息。
         state.lock().unwrap().context.push(user_msg("继续吧"));
-        let again = compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None)
+        let again = compact_in_state(&rc, &compactor, &config, &state, 100_000, false, None, None)
             .await
             .unwrap();
         assert!(again.is_none(), "压缩成功后短消息不应再触发压缩: {again:?}");
         assert_eq!(model.requests().len(), 1, "只应有一次摘要调用");
-        assert_eq!(state.lock().unwrap().context.len(), 3);
+        assert_eq!(state.lock().unwrap().context.len(), 4);
     }
 }

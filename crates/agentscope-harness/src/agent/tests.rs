@@ -330,7 +330,8 @@ async fn compact_now_forces_compaction_and_persists() {
     let detail = agent.compact_now(None, "s1").await.unwrap();
     assert_eq!(detail.as_deref(), Some("5 条消息合并为 1 条摘要"));
     let compacted = agent.delegate.agent_state_for(None, "s1").unwrap();
-    assert_eq!(compacted.context.len(), 2);
+    // 恢复包：摘要 + tail + 恢复包。
+    assert_eq!(compacted.context.len(), 3);
     assert_eq!(
         compacted.context[0].name,
         crate::memory::COMPACTION_SUMMARY_MSG_NAME
@@ -806,4 +807,79 @@ async fn build_registers_self_state_and_self_review_tools() {
     );
     agent.close();
     std::fs::remove_dir_all(&workspace).ok();
+}
+
+// ---------- 双层记忆注入（apply_memory_injection / memory_section） ----------
+
+/// 真实磁盘工作区（memory_section 用 std::fs 直读，不能用 InMemory FS）。
+fn real_ws(tag: &str) -> (PathBuf, Arc<WorkspaceManager>) {
+    let root = temp_dir(tag);
+    let fs = crate::workspace::LocalFilesystem::new(
+        root.clone(),
+        crate::workspace::LocalFsMode::Sandboxed,
+        crate::workspace::PathPolicy::empty(),
+    );
+    let ws = Arc::new(WorkspaceManager::with_filesystem(root.clone(), Arc::new(fs)));
+    (root, ws)
+}
+
+#[test]
+fn memory_injection_orders_global_before_project() {
+    let (user_root, user_ws) = real_ws("mem-user");
+    let (proj_root, proj_ws) = real_ws("mem-proj");
+    std::fs::write(user_root.join("USER.md"), "- 用户偏好简洁汇报").unwrap();
+    std::fs::write(user_root.join("MEMORY.md"), "- cmd 引号坑写 .mjs").unwrap();
+    std::fs::write(proj_root.join("MEMORY.md"), "- 本仓库 clippy 单 crate 跑").unwrap();
+    let out = apply_memory_injection("BASE", Some(&user_ws), Some(&proj_ws));
+    assert!(out.starts_with("BASE\n"), "提示词原文应在前: {out}");
+    let user_pos = out.find("### 已载入的用户档案 USER.md").expect("USER.md 段");
+    let global_pos = out.find("### 已载入的全局 MEMORY.md").expect("全局段");
+    let proj_pos = out.find("### 已载入的 MEMORY.md").expect("项目段");
+    assert!(user_pos < global_pos && global_pos < proj_pos, "顺序应全局在前、项目在后: {out}");
+    assert!(out.contains("用户偏好简洁汇报"));
+    assert!(out.contains("cmd 引号坑写 .mjs"));
+    assert!(out.contains("本仓库 clippy 单 crate 跑"));
+    std::fs::remove_dir_all(&user_root).ok();
+    std::fs::remove_dir_all(&proj_root).ok();
+}
+
+#[test]
+fn memory_injection_without_any_archive_returns_prompt_untouched() {
+    let (_user_root, user_ws) = real_ws("mem-empty");
+    let out = apply_memory_injection("BASE", Some(&user_ws), None);
+    assert_eq!(out, "BASE", "无任何档案时提示词原样返回（KV-cache 纪律）");
+}
+
+#[test]
+fn memory_section_truncates_overlong_entries() {
+    let (root, ws) = real_ws("mem-trunc");
+    std::fs::write(root.join("MEMORY.md"), "x".repeat(3000)).unwrap();
+    let seg = memory_section(ws.root(), "MEMORY.md", 100).unwrap();
+    assert!(seg.chars().count() < 3000, "超限应截断");
+    assert!(seg.contains("（已截断"), "截断应带提示后缀");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn memory_injection_includes_knowledge_index() {
+    let (_user_root, user_ws) = real_ws("mem-kuser");
+    let (proj_root, proj_ws) = real_ws("mem-kproj");
+    std::fs::create_dir_all(proj_root.join("knowledge")).unwrap();
+    std::fs::write(
+        proj_root.join("knowledge/_index.md"),
+        "- build-verification — 构建验证命令链",
+    )
+    .unwrap();
+    let out = apply_memory_injection("BASE", Some(&user_ws), Some(&proj_ws));
+    assert!(
+        out.contains("### 知识库索引 knowledge/"),
+        "应有知识库索引段: {out}"
+    );
+    assert!(out.contains("build-verification"), "索引内容应注入: {out}");
+    std::fs::remove_dir_all(&proj_root).ok();
+    // 无 knowledge/_index.md 时无该段（不注入空段）。
+    let (proj2_root, proj2_ws) = real_ws("mem-kproj2");
+    let out2 = apply_memory_injection("BASE", Some(&user_ws), Some(&proj2_ws));
+    assert!(!out2.contains("知识库索引"), "无索引文件不应注入该段: {out2}");
+    std::fs::remove_dir_all(&proj2_root).ok();
 }

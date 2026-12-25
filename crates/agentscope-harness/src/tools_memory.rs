@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use crate::workspace::constants::MEMORY_DIR;
+use crate::agent::GLOBAL_MEMORY_INJECT_CHARS;
 
 use serde_json::{json, Value};
 
@@ -41,13 +42,23 @@ fn match_mode(input: &Value) -> Result<KeywordMode, ToolOutput> {
 // ---------------------------------------------------------------------------
 
 /// 保存长期记忆（对应 Java `MemorySaveTool`）：追加到 MEMORY.md 与今日台账。
+/// `scope: "global"` 写用户级全局档案（跨项目知识，无台账），否则写项目档案。
 pub struct MemorySaveTool {
     workspace: Arc<WorkspaceManager>,
+    /// 全局记忆根（`~/.oxidea/agent`）：`scope: "global"` 的写入目标；
+    /// `None` 时 global 写入报错引导回落 project。
+    user_workspace: Option<Arc<WorkspaceManager>>,
 }
 
 impl MemorySaveTool {
     pub fn new(workspace: Arc<WorkspaceManager>) -> Self {
-        Self { workspace }
+        Self { workspace, user_workspace: None }
+    }
+
+    /// 挂上全局记忆根（acp 装配：`~/.oxidea/agent`，未配置则不挂）。
+    pub fn with_user_workspace(mut self, ws: Arc<WorkspaceManager>) -> Self {
+        self.user_workspace = Some(ws);
+        self
     }
 }
 
@@ -75,6 +86,11 @@ impl Tool for MemorySaveTool {
                 "content": {
                     "type": "string",
                     "description": "The memory content to save (markdown bullet points recommended)"
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["project", "global"],
+                    "description": "Where to store this memory. project (default): this repository's memory, used in sessions of this project. global: user-level cross-project knowledge (methodology lessons, machine environment facts, user preferences) — only when the knowledge stays true in ANY other project; the review pipeline moves such entries to the global store."
                 }
             },
             "required": ["content"]
@@ -88,7 +104,47 @@ impl Tool for MemorySaveTool {
         if content.trim().is_empty() {
             return Ok(ToolOutput::error("content is required"));
         }
+        let scope = input.get("scope").and_then(Value::as_str).unwrap_or("project");
+        if scope != "project" && scope != "global" {
+            return Ok(ToolOutput::error(format!(
+                "Invalid scope: {scope}. Must be one of: project, global"
+            )));
+        }
         let rc = RuntimeContext::new();
+
+        // 全局档案（跨项目知识）：只写全局 MEMORY.md（无台账——全局层不接 flush
+        // 流）。字符硬上限超限报错（错误驱动策展，对齐 Hermes；不静默截断）。
+        if scope == "global" {
+            let Some(ws) = &self.user_workspace else {
+                return Ok(ToolOutput::error(
+                    "Global memory is not configured in this session; save with scope=\"project\" instead",
+                ));
+            };
+            let existing = std::fs::read_to_string(ws.root().join(MEMORY_MD)).unwrap_or_default();
+            let used = existing.trim().chars().count();
+            let incoming = content.trim().chars().count();
+            if used + incoming + 2 > crate::agent::GLOBAL_MEMORY_INJECT_CHARS {
+                return Ok(ToolOutput::error(format!(
+                    "Global MEMORY.md is at capacity ({used}/{GLOBAL_MEMORY_INJECT_CHARS} chars, \
+                     incoming {incoming}). It doubles as the cross-project injection budget: \
+                     consolidate low-value entries first (memory_edit is not available yet; \
+                     edit ~/.oxidea/agent/MEMORY.md manually or wait for the curation pass), then retry."
+                )));
+            }
+            if let Err(error) = ws
+                .append_utf8_workspace_relative(&rc, MEMORY_MD, &format!("\n{content}\n"))
+                .await
+            {
+                return Ok(ToolOutput::error(format!("Failed to save global memory: {error}")));
+            }
+            let count = content.lines().filter(|l| l.trim_start().starts_with('-')).count();
+            return Ok(ToolOutput::ok(format!(
+                "Saved {} memories to global MEMORY.md (cross-project)",
+                count.max(1)
+            )));
+        }
+
+        // 项目档案：MEMORY.md + 今日台账（台账是策展原料，供 consolidation 审核）。
         let today = crate::memory::today_iso_date();
         let daily_rel_path = format!("{MEMORY_DIR}/{today}.md");
         let daily_entry = format!("\n## Memory Save — {}\n{content}\n", now_instant());
@@ -259,7 +315,8 @@ impl Tool for MemorySearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search long-term memory files for a keyword or phrase (case-insensitive). \
+        "Search long-term memory and knowledge files for a keyword or phrase (case-insensitive). \
+         Covers MEMORY.md, the memory/ daily ledgers and knowledge/ topic archives. \
          Returns matching lines with their source location."
     }
 
@@ -334,12 +391,21 @@ pub struct MemoryToolSet {
 }
 
 impl MemoryToolSet {
-    pub fn new(workspace: Arc<WorkspaceManager>) -> Self {
-        Self {
+    /// `user_workspace`：全局记忆根（`~/.oxidea/agent`）；`None` 时 memory_save
+    /// 的 `scope: "global"` 报错引导回落 project。
+    pub fn new(
+        workspace: Arc<WorkspaceManager>,
+        user_workspace: Option<Arc<WorkspaceManager>>,
+    ) -> Self {
+        let mut set = Self {
             memory_save: MemorySaveTool::new(Arc::clone(&workspace)),
             memory_get: MemoryGetTool::new(Arc::clone(&workspace)),
             memory_search: MemorySearchTool::new(workspace),
+        };
+        if let Some(ws) = user_workspace {
+            set.memory_save = set.memory_save.with_user_workspace(ws);
         }
+        set
     }
 }
 
@@ -527,5 +593,73 @@ mod tests {
         let output = tool.call(json!({"query": "fact"})).await.unwrap();
         assert!(output.content.contains("MEMORY.md#1:"));
         assert!(output.content.contains("memory/2026-01-01.md#1:"));
+    }
+
+    // ---------- scope=global 路由（全局层容量检查直读真盘，测试用真实磁盘 WS） ----------
+
+    fn real_disk_ws(tag: &str) -> (std::path::PathBuf, Arc<WorkspaceManager>) {
+        let root = std::env::temp_dir().join(format!(
+            "harness-memscope-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fs: Arc<dyn crate::workspace::Filesystem> = Arc::new(crate::workspace::LocalFilesystem::new(
+            root.clone(),
+            crate::workspace::LocalFsMode::Sandboxed,
+            crate::workspace::PathPolicy::empty(),
+        ));
+        (root.clone(), Arc::new(WorkspaceManager::with_filesystem(root, fs)))
+    }
+
+    #[tokio::test]
+    async fn save_global_routes_to_user_workspace() {
+        let (proj_root, proj_ws) = real_disk_ws("proj");
+        let (user_root, user_ws) = real_disk_ws("user");
+        let tool = MemorySaveTool::new(proj_ws).with_user_workspace(user_ws);
+        let out = tool
+            .call(json!({"content": "- 跨项目方法论：先探测再推送", "scope": "global"}))
+            .await
+            .unwrap();
+        assert!(out.content.contains("global MEMORY.md"), "{out:?}");
+        let global_md = std::fs::read_to_string(user_root.join("MEMORY.md")).unwrap();
+        assert!(global_md.contains("先探测再推送"));
+        // 项目层不受影响：项目 MEMORY.md 不落、台账不创建。
+        assert!(!proj_root.join("MEMORY.md").exists());
+        let ledger_has_files = std::fs::read_dir(proj_root.join("memory"))
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+        assert!(!ledger_has_files, "global 写入不应产生项目台账");
+        std::fs::remove_dir_all(&proj_root).ok();
+        std::fs::remove_dir_all(&user_root).ok();
+    }
+
+    #[tokio::test]
+    async fn save_global_without_user_workspace_errors() {
+        let (proj_root, proj_ws) = real_disk_ws("nouser");
+        let tool = MemorySaveTool::new(proj_ws);
+        let out = tool
+            .call(json!({"content": "- x", "scope": "global"}))
+            .await
+            .unwrap();
+        assert!(out.content.contains("Global memory is not configured"), "{out:?}");
+        std::fs::remove_dir_all(&proj_root).ok();
+    }
+
+    #[tokio::test]
+    async fn save_global_over_capacity_errors_instead_of_truncating() {
+        let (user_root, user_ws) = real_disk_ws("full");
+        std::fs::write(user_root.join("MEMORY.md"), "y".repeat(2_200)).unwrap();
+        let (proj_root, proj_ws) = real_disk_ws("fullp");
+        let tool = MemorySaveTool::new(proj_ws).with_user_workspace(user_ws);
+        let out = tool
+            .call(json!({"content": "- 新条目", "scope": "global"}))
+            .await
+            .unwrap();
+        assert!(out.content.contains("at capacity"), "{out:?}");
+        // 错误驱动策展：超限报错，不得静默截断或追加。
+        let md = std::fs::read_to_string(user_root.join("MEMORY.md")).unwrap();
+        assert!(!md.contains("新条目"));
+        std::fs::remove_dir_all(&proj_root).ok();
+        std::fs::remove_dir_all(&user_root).ok();
     }
 }

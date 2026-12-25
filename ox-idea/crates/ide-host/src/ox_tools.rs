@@ -146,12 +146,18 @@ fn summarize_configs(configs: &[ide_run::RunConfig]) -> String {
     out
 }
 
-/// 构造工具提供者：未命中项目或项目不可用时返回空工具集与无记忆锚点
-/// （agent 优雅降级为文件 + shell）。
+/// 全局记忆锚 `~/.oxidea/agent`（用户级、跨项目）：未命中项目的会话也注入，
+/// 让 agent 在任意目录都带跨项目常识。home 不可得时返回 None（降级不接全局层）。
+fn user_memory_root() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|home| home.join(".oxidea").join("agent"))
+}
+
+/// 构造工具提供者：未命中项目或项目不可用时返回空工具集与无项目记忆锚点
+/// （agent 优雅降级为文件 + shell；全局记忆层不受影响）。
 pub fn ox_tool_provider(host: Arc<Host>) -> OxToolProvider {
     Arc::new(move |cwd| {
         let Some(project) = project_for(&host, cwd) else {
-            return OxHostContext { tools: Vec::new(), memory_root: None, project_brief: None, ide_snapshot: None };
+            return OxHostContext { tools: Vec::new(), memory_root: None, user_memory_root: user_memory_root(), project_brief: None, ide_snapshot: None };
         };
         let registry = Arc::new(Registry::new(host.clone()));
         let tools = match registry.tools(&project) {
@@ -186,7 +192,7 @@ pub fn ox_tool_provider(host: Arc<Host>) -> OxToolProvider {
         let snapshot_project = project.clone();
         let ide_snapshot: Option<agentscope_acp::IdeSnapshot> =
             Some(Arc::new(move || snapshot_host.ide_snapshot_text(&snapshot_project)));
-        OxHostContext { tools, memory_root: Some(memory_root), project_brief, ide_snapshot }
+        OxHostContext { tools, memory_root: Some(memory_root), user_memory_root: user_memory_root(), project_brief, ide_snapshot }
     })
 }
 

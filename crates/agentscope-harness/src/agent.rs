@@ -105,6 +105,71 @@ pub const GENERAL_PURPOSE_NAME: &str = "general-purpose";
 /// 细节引导模型用 memory_search 查询每日台账。
 const MEMORY_INJECT_CHARS: usize = 12_000;
 
+/// 全局记忆注入上限（对齐 Hermes Agent 的字符硬上限——文件即注入预算）：
+/// 全局 MEMORY.md ~800 tok（2200 chars，方法论/环境事实）、
+/// USER.md ~500 tok（1375 chars，用户偏好/工作习惯/情绪模式）。
+/// 超限不截断写入而是报错（错误驱动策展），截断只发生在读取注入侧兜底。
+pub(crate) const GLOBAL_MEMORY_INJECT_CHARS: usize = 2_200;
+pub(crate) const USER_PROFILE_INJECT_CHARS: usize = 1_375;
+
+/// 知识库索引注入上限：`knowledge/_index.md` 只该是每文件一行的紧凑索引，
+/// 超限截断兜底（正文按需 read_file/memory_search）。
+pub(crate) const KNOWLEDGE_INDEX_INJECT_CHARS: usize = 800;
+
+/// 读一个记忆文件并按字符上限截断（UTF-8 安全）；文件不存在或为空返回 None。
+/// 三个档案（项目 MEMORY.md / 全局 MEMORY.md / USER.md）共用同一读取语义。
+fn memory_section(root: &std::path::Path, file: &str, limit: usize) -> Option<String> {
+    let md = std::fs::read_to_string(root.join(file)).ok()?;
+    let md = md.trim();
+    (!md.is_empty()).then(|| {
+        let mut injected = md.to_owned();
+        if injected.chars().count() > limit {
+            injected = injected.chars().take(limit).collect();
+            injected.push_str("\n…（已截断，细节用 memory_search 查询）");
+        }
+        injected
+    })
+}
+
+/// 双层记忆注入（全局在前、项目在后）：全局档案是跨项目常识（未命中项目也
+/// 注入），项目档案是本仓库动态知识。无任何档案时提示词原样返回（KV-cache
+/// 纪律：注入内容在会话中不重写，只在会话启动/压缩恢复点计算）。
+/// 提取为纯函数便于直接单测注入顺序与空档。
+fn apply_memory_injection(
+    prompt: &str,
+    user_ws: Option<&WorkspaceManager>,
+    project_ws: Option<&WorkspaceManager>,
+) -> String {
+    let mut sections = Vec::new();
+    if let Some(ws) = user_ws {
+        if let Some(seg) = memory_section(ws.root(), "USER.md", USER_PROFILE_INJECT_CHARS) {
+            sections.push(format!("### 已载入的用户档案 USER.md\n{seg}"));
+        }
+        if let Some(seg) = memory_section(ws.root(), "MEMORY.md", GLOBAL_MEMORY_INJECT_CHARS) {
+            sections.push(format!("### 已载入的全局 MEMORY.md\n{seg}"));
+        }
+    }
+    if let Some(ws) = project_ws {
+        if let Some(seg) = memory_section(ws.root(), "MEMORY.md", MEMORY_INJECT_CHARS) {
+            sections.push(format!("### 已载入的 MEMORY.md\n{seg}"));
+        }
+        // 知识库索引：策展时按主题归档的 knowledge/ 目录目录页——开局让模型
+        // 知道库里有何物，正文按需 read_file / memory_search 兜底检索。
+        if let Some(seg) = memory_section(
+            ws.root(),
+            "knowledge/_index.md",
+            KNOWLEDGE_INDEX_INJECT_CHARS,
+        ) {
+            sections.push(format!("### 知识库索引 knowledge/\n{seg}"));
+        }
+    }
+    if sections.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!("{prompt}\n{}\n", sections.join("\n"))
+    }
+}
+
 /// `general-purpose` 条目描述（对齐 Java 固定描述）。
 pub const GENERAL_PURPOSE_DESCRIPTION: &str = "General-purpose subagent with same capabilities as the main agent. Use for any isolated task that can be fully delegated.";
 
@@ -139,6 +204,8 @@ struct CompactionRuntime {
     compactor: Arc<ConversationCompactor>,
     config: CompactionConfig,
     window: usize,
+    /// 压缩恢复包的黑板数据源（蓝本 §7）：None = 恢复包只有自查引导。
+    blackboard: Option<crate::blackboard::BlackboardStore>,
 }
 
 impl HarnessAgent {
@@ -293,6 +360,7 @@ impl HarnessAgent {
             compaction.window,
             true,
             None,
+            compaction.blackboard.as_ref(),
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -407,6 +475,13 @@ pub struct HarnessAgentBuilder {
     /// 记忆工作区（flush/consolidation 的落盘根）：`None` 用主工作区。
     /// studio 把它锚到 `<项目>/.ox`，与 memory_save 工具同根——记忆不落项目根。
     memory_workspace: Option<Arc<WorkspaceManager>>,
+    /// 全局记忆工作区（用户级 `~/.oxidea/agent`，跨项目）：`None` 不接全局层。
+    /// 启动时注入 USER.md（用户档案）+ 全局 MEMORY.md（方法论/环境事实），
+    /// memory_save 的 `scope: "global"` 写到这里。与项目层相互独立。
+    user_memory_workspace: Option<Arc<WorkspaceManager>>,
+    /// 黑板存储（压缩恢复包的数据源，蓝本 §7）：`None` 恢复包只有自查引导。
+    /// 与 memory_save/memory 中间件的黑板同一实例（同根 blackboard.json）。
+    blackboard: Option<crate::blackboard::BlackboardStore>,
     /// 孤儿工具调用恢复策略（对应 Java `enablePendingToolRecovery`）：
     /// `Some(true)` 开启，`Some(false)` 关闭，`None` = 不指定（子代理继承父设置）。
     enable_pending_tool_recovery: Option<bool>,
@@ -440,6 +515,8 @@ impl HarnessAgentBuilder {
             no_permission_prompts: false,
             compaction_config: Some(CompactionConfig::default()),
             memory_workspace: None,
+            user_memory_workspace: None,
+            blackboard: None,
             enable_pending_tool_recovery: None,
         }
     }
@@ -577,6 +654,21 @@ impl HarnessAgentBuilder {
     /// studio 锚到 `<项目>/.ox`，与 memory_save 工具同根。
     pub fn with_memory_workspace(mut self, ws: Arc<WorkspaceManager>) -> Self {
         self.memory_workspace = Some(ws);
+        self
+    }
+
+    /// 全局记忆工作区（用户级 `~/.oxidea/agent`，跨项目共享）：启动注入
+    /// USER.md + 全局 MEMORY.md，memory_save 的 `scope: "global"` 写入。
+    /// 未命中项目的会话也应装配（跨项目常识随处可用）。
+    pub fn with_user_memory_workspace(mut self, ws: Arc<WorkspaceManager>) -> Self {
+        self.user_memory_workspace = Some(ws);
+        self
+    }
+
+    /// 黑板存储（压缩恢复包的数据源）：压缩提交后注入黑板最近结论 + 自查
+    /// 引导；不传则恢复包只有引导文本。与记忆中间件的黑板同实例。
+    pub fn with_blackboard(mut self, store: crate::blackboard::BlackboardStore) -> Self {
+        self.blackboard = Some(store);
         self
     }
 
@@ -812,13 +904,16 @@ impl HarnessAgentBuilder {
                     compactor: Arc::clone(&compactor),
                     config: config.clone(),
                     window: compaction_window,
+                    blackboard: self.blackboard.clone(),
                 });
                 let hook: IterationHook = {
                     let compactor = Arc::clone(&compactor);
                     let config = config.clone();
+                    let hook_blackboard = self.blackboard.clone();
                     Arc::new(move |rc, state, forced, sink| {
                         let compactor = Arc::clone(&compactor);
                         let config = config.clone();
+                        let hook_blackboard = hook_blackboard.clone();
                         Box::pin(async move {
                             // 压缩说明只对手动 /compact 有意义；失败降级为不压缩
                             // （不阻断调用），但发 Failed 事件让前端卡片落定失败态，
@@ -831,6 +926,7 @@ impl HarnessAgentBuilder {
                                 compaction_window,
                                 forced,
                                 sink,
+                                hook_blackboard.as_ref(),
                             )
                             .await
                             {
@@ -894,22 +990,12 @@ impl HarnessAgentBuilder {
         // 新会话带着过往沉淀的上下文——记忆管线的「读」不依赖模型主动 search，
         // 否则每次启动都是失忆状态（工具在、管线死）。超出上限按字符截断，
         // 细节引导模型用 memory_search 查询。
-        let sys_prompt = self.sys_prompt.map(|prompt| {
-            self.memory_workspace
-                .as_ref()
-                .and_then(|ws| {
-                    let md = std::fs::read_to_string(ws.root().join("MEMORY.md")).ok()?;
-                    let md = md.trim();
-                    (!md.is_empty()).then(|| {
-                        let mut injected = md.to_owned();
-                        if injected.chars().count() > MEMORY_INJECT_CHARS {
-                            injected = injected.chars().take(MEMORY_INJECT_CHARS).collect();
-                            injected.push_str("\n…（已截断，细节用 memory_search 查询）");
-                        }
-                        format!("{prompt}\n### 已载入的 MEMORY.md\n{injected}\n")
-                    })
-                })
-                .unwrap_or(prompt)
+        let sys_prompt = self.sys_prompt.as_deref().map(|prompt| {
+            apply_memory_injection(
+                prompt,
+                self.user_memory_workspace.as_deref(),
+                self.memory_workspace.as_deref(),
+            )
         });
         if let Some(prompt) = sys_prompt {
             builder = builder.sys_prompt(prompt);

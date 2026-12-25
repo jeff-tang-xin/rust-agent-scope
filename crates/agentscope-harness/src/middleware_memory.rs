@@ -19,6 +19,7 @@ use agentscope_core::RuntimeContext;
 use crate::coordination::{blank_to_empty, now_epoch_millis, IsolationScope, PeriodicGate};
 use crate::memory::{
     MemoryBackgroundTasks, MemoryConfig, MemoryConsolidator, MemoryFlushManager, FlushTrigger,
+    DEFAULT_CONSOLIDATION_MAX_TOKENS, DEFAULT_CONSOLIDATION_PROMPT,
 };
 use crate::workspace::WorkspaceManager;
 
@@ -224,7 +225,14 @@ impl Middleware for MemoryFlushMiddleware {
 pub struct MemoryMaintenanceMiddleware {
     instance_id: u64,
     workspace: Arc<WorkspaceManager>,
+    /// 全局记忆工作区（来自 [`MemoryConfig::user_workspace`]）：审核分流的
+    /// global / 用户档案条目写入处；`None` = 不分流。
+    user_workspace: Option<Arc<WorkspaceManager>>,
+    /// 黑板报存储（来自 [`MemoryConfig::blackboard`]）：结论并入审核候选。
+    blackboard: Option<crate::blackboard::BlackboardStore>,
     model: Arc<dyn Model>,
+    /// 审核门（主力把关），来自 [`MemoryConfig::review_model`]；`None` = 单步合并。
+    review_model: Option<Arc<dyn Model>>,
     consolidation_prompt: String,
     consolidation_max_tokens: usize,
     consolidation_min_gap: Duration,
@@ -252,7 +260,10 @@ impl MemoryMaintenanceMiddleware {
         Self {
             instance_id: INSTANCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             workspace,
+            user_workspace: config.user_workspace.clone(),
+            blackboard: config.blackboard.clone(),
             model: config.model.clone().unwrap_or(model),
+            review_model: config.review_model.clone(),
             consolidation_prompt: config.consolidation_prompt.clone().unwrap_or_default(),
             consolidation_max_tokens: config.consolidation_max_tokens,
             consolidation_min_gap: config.consolidation_min_gap,
@@ -286,6 +297,9 @@ impl Middleware for MemoryMaintenanceMiddleware {
         }
         let workspace = Arc::clone(&self.workspace);
         let model = Arc::clone(&self.model);
+        let review_model = self.review_model.clone();
+        let user_workspace = self.user_workspace.clone();
+        let blackboard = self.blackboard.clone();
         let consolidation_prompt = self.consolidation_prompt.clone();
         let consolidation_max_tokens = self.consolidation_max_tokens;
         let retention_days = self.daily_file_retention_days;
@@ -295,10 +309,32 @@ impl Middleware for MemoryMaintenanceMiddleware {
             if let Err(error) = expire_daily_files(&rc, &workspace, retention_days).await {
                 eprintln!("[memory-maintenance] expire failed: {error}");
             }
-            let consolidator = if consolidation_prompt.is_empty() {
-                MemoryConsolidator::new(workspace, model)
+            let base = if consolidation_prompt.is_empty() {
+                MemoryConsolidator::with_review(
+                    Arc::clone(&workspace),
+                    Arc::clone(&model),
+                    review_model,
+                    DEFAULT_CONSOLIDATION_PROMPT.to_string(),
+                    DEFAULT_CONSOLIDATION_MAX_TOKENS,
+                )
             } else {
-                MemoryConsolidator::with_options(workspace, model, consolidation_prompt, consolidation_max_tokens)
+                MemoryConsolidator::with_review(
+                    Arc::clone(&workspace),
+                    Arc::clone(&model),
+                    review_model,
+                    consolidation_prompt,
+                    consolidation_max_tokens,
+                )
+            };
+            let consolidator = {
+                let mut c = base;
+                if let Some(ws) = user_workspace {
+                    c = c.with_user_workspace(ws);
+                }
+                if let Some(store) = blackboard {
+                    c = c.with_blackboard(store);
+                }
+                c
             };
             if let Err(error) = consolidator.consolidate(&rc).await {
                 eprintln!("[memory-maintenance] consolidate failed: {error}");
