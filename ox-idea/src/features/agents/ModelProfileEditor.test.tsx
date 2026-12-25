@@ -249,6 +249,22 @@ describe("ModelProfiles", () => {
     expect(screen.getByText("Default").parentElement).toHaveTextContent("b");
   });
 
+  it("turning a card into a helper drops its own auxModel, and back leaves a plain main", () => {
+    const { saved } = setup({
+      [PROFILES_ENV]: '[{"id":"gpt","auxModel":"helper"},{"id":"helper","auxiliary":true}]',
+    });
+    const role = () => screen.getAllByRole("switch", { name: "Auxiliary" });
+    expect(role()[0]).toHaveAttribute("aria-checked", "false");
+    expect(role()[1]).toHaveAttribute("aria-checked", "true");
+    // On: auxiliary is written and the card's own auxModel goes with it (a helper runs no helper).
+    fireEvent.click(role()[0]!);
+    expect(saved()[0]).toEqual({ id: "gpt", auxiliary: true });
+    expect(saved()[1]).toEqual({ id: "helper", auxiliary: true });
+    // Off: a plain main again, without the dropped auxModel.
+    fireEvent.click(role()[0]!);
+    expect(saved(1)[0]).toEqual({ id: "gpt" });
+  });
+
   it("adds a profile next to the others and removes one", () => {
     const { saved } = setup({
       [PROFILES_ENV]: '[{"id":"qwen","model":"qwen3-coder-plus"},{"id":"gpt","model":"gpt-4.1"}]',

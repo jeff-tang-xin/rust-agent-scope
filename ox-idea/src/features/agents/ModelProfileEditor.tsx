@@ -14,6 +14,7 @@ import { formatEnv } from "./agentEnv";
 import {
   addEffort,
   advancedKey,
+  auxModelOf,
   formatAdvanced,
   isAuxiliary,
   DEFAULT_PROVIDER,
@@ -226,6 +227,24 @@ export function ModelProfiles({
               onToggleAdvanced={() => setLocal(i, (card) => ({ ...card, advancedOpen: !advancedOpen(i, p) }))}
               onAdvancedChange={(text) => changeAdvanced(i, text)}
               onRemove={() => remove(i)}
+              candidates={profiles.flatMap((p2, j) => {
+                const id = p2.id.trim();
+                if (j === i || !id) return [];
+                return [{ value: id, label: `${profileTitle(p2)}${isAuxiliary(p2) ? " (helper)" : ""}` }];
+              })}
+              onAuxiliary={(on) =>
+                commit(
+                  replace(
+                    profiles,
+                    i,
+                    // A helper runs no helper: turning a card auxiliary drops its own auxModel.
+                    on
+                      ? setKey(setKey(p, "auxiliary", true), "auxModel", undefined)
+                      : setKey(p, "auxiliary", undefined),
+                  ),
+                )
+              }
+              onAuxModel={(id) => commit(replace(profiles, i, setKey(p, "auxModel", id || undefined)))}
             />
           ))}
         </div>
@@ -284,6 +303,9 @@ function ProfileCard({
   onToggleAdvanced,
   onAdvancedChange,
   onRemove,
+  candidates,
+  onAuxiliary,
+  onAuxModel,
 }: {
   index: number;
   profile: ModelProfile;
@@ -306,6 +328,10 @@ function ProfileCard({
   onToggleAdvanced: () => void;
   onAdvancedChange: (text: string) => void;
   onRemove: () => void;
+  /** Other profiles offered as this main model's lightweight helper; empty ids excluded. */
+  candidates: SelectOption<string>[];
+  onAuxiliary: (on: boolean) => void;
+  onAuxModel: (id: string) => void;
 }) {
   const base = `ox-profile-${index}`;
   const at = (field: ProfileProblem["field"]) => problems.filter((problem) => problem.field === field);
@@ -415,6 +441,33 @@ function ProfileCard({
           onChange={(e) => onChange("apiKey", e.target.value)}
         />
       </CardField>
+      <div className={styles.row}>
+        <CardField id={`${base}-role`} label={<T>Role</T>}>
+          <Toggle
+            checked={isAuxiliary(profile)}
+            label={<T>Auxiliary (helper only)</T>}
+            aria-label={tx("Auxiliary")}
+            disabled={saving}
+            onChange={(on) => onAuxiliary(on)}
+          />
+        </CardField>
+        {!isAuxiliary(profile) && (
+          <CardField
+            id={`${base}-aux-model`}
+            label={<T>Lightweight helper model</T>}
+            problems={at("advanced").filter((p) => /auxModel/i.test(p.message))}
+          >
+            <Select
+              id={`${base}-aux-model`}
+              value={auxModelOf(profile)}
+              options={[{ value: "", label: "None" }, ...candidates]}
+              disabled={saving || candidates.length === 0}
+              onChange={(v) => onAuxModel(v)}
+              aria-label={tx("Lightweight helper model")}
+            />
+          </CardField>
+        )}
+      </div>
       <CardField id={`${base}-max-input-tokens`} label={<T>Context window (tokens)</T>} problems={at("maxInputTokens")}>
         <Input
           id={`${base}-max-input-tokens`}

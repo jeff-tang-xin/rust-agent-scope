@@ -331,6 +331,8 @@ export const modelOf = (p: ModelProfile) => p.model.trim() || p.id.trim();
 export const profileTitle = (p: ModelProfile) => p.name.trim() || modelOf(p);
 /** `auxiliary: true`: a helper profile that the model menu leaves out. */
 export const isAuxiliary = (p: ModelProfile) => p.auxiliary === true;
+/** The `auxModel` a card edits: the id of the profile that runs lightweight jobs for this one. */
+export const auxModelOf = (p: ModelProfile) => (typeof p.auxModel === "string" ? p.auxModel.trim() : "");
 
 /** Whether `key` of the profile is edited as text: not an input's, and not a control's (a `reasoning` the levels cannot show is text). */
 const isText = (p: ModelProfile, key: string) =>

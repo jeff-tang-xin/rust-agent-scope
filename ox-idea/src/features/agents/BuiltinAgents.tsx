@@ -299,7 +299,11 @@ function OxModelFields({
         <T>Model provider</T>
       </h4>
       <p className={styles.hint}>
-        <T>New sessions start with the first profile; pick another in the composer's model menu.</T>
+        <T>
+          New sessions start with the first main profile; pick another in the composer's model menu. A card marked
+          Auxiliary stays out of that menu and only runs lightweight jobs — a main profile's Aux model uses it for
+          image description and memory consolidation.
+        </T>
       </p>
       {env && (
         <ModelProfiles
