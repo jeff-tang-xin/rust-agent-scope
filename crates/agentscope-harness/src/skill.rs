@@ -1784,4 +1784,79 @@ mod tests {
         assert_eq!(super::resolve_max_desc_chars(Some("0")), super::SKILL_DESC_MAX_CHARS);
         assert_eq!(super::resolve_max_desc_chars(Some(" 256 ")), 256);
     }
+
+    /// 回归：目录 junction（reparse point）里的 skill 必须能被发现。此前 glob 用
+    /// DirEntry::file_type（不跟随链接），junction 目录被静默跳过——而 L1 清单的
+    /// std::fs 直读跟随链接，两边不一致导致「清单有、load_skill 找不到」
+    /// （本机 frontend-design 即 junction → .agents/skills/frontend-design）。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn user_repo_discovers_skills_behind_directory_junction() {
+        // harness 无 tempfile dev-dep：临时 home 建在系统临时目录，测试后清理。
+        let home = std::env::temp_dir().join("ox-skill-junction-home");
+        let _ = std::fs::remove_dir_all(&home);
+        // 真实 skill 目录放在 junction 之外，junction 挂进 skills 根：
+        // <home>/target-skill/SKILL.md ← <home>/.claude/skills/demo-junction
+        let target = home.join("target-skill");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            target.join("SKILL.md"),
+            "---\nname: demo-junction\ndescription: behind a junction\n---\nbody",
+        )
+        .unwrap();
+        let skills_root = home.join(".claude").join("skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        let link = skills_root.join("demo-junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J 创建失败");
+
+        let fs: std::sync::Arc<dyn crate::Filesystem> = std::sync::Arc::new(
+            crate::workspace::LocalFilesystem::new(
+                home.clone(),
+                crate::workspace::LocalFsMode::Sandboxed,
+                crate::workspace::PathPolicy::empty(),
+            ),
+        );
+        let repo = WorkspaceSkillRepository::new(fs, ".claude/skills", Some("user"), false);
+        let rc = RuntimeContext::new();
+        let skills = repo.get_all_skills(&rc).await;
+        assert_eq!(skills.len(), 1, "junction 内的 skill 应被发现");
+        assert_eq!(skills[0].name(), Some("demo-junction"));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 复现 acp 装配的 user 仓库路径（session.rs：`sandboxed(home)` 锚定用户主目录、
+    /// 相对目录 `.claude/skills`、Sandboxed + 空 PathPolicy）：tempdir 模拟 home 布局，
+    /// get_all_skills 必须能发现其下的 skill——load_skill 的 user 级检索靠它供给。
+    #[tokio::test]
+    async fn user_repo_under_sandboxed_home_discovers_skills() {
+        // harness 无 tempfile dev-dep：临时 home 建在系统临时目录，测试后清理。
+        let home = std::env::temp_dir().join("ox-skill-repro-home");
+        let _ = std::fs::remove_dir_all(&home);
+        let skill_dir = home.join(".claude").join("skills").join("demo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: demo helper\n---\nbody",
+        )
+        .unwrap();
+        let fs: std::sync::Arc<dyn crate::Filesystem> = std::sync::Arc::new(
+            crate::workspace::LocalFilesystem::new(
+                home.clone(),
+                crate::workspace::LocalFsMode::Sandboxed,
+                crate::workspace::PathPolicy::empty(),
+            ),
+        );
+        let repo = WorkspaceSkillRepository::new(fs, ".claude/skills", Some("user"), false);
+        let rc = RuntimeContext::new();
+        let skills = repo.get_all_skills(&rc).await;
+        assert_eq!(skills.len(), 1, "sandboxed home 仓库应发现 skill");
+        assert_eq!(skills[0].name(), Some("demo-skill"));
+        std::fs::remove_dir_all(&home).ok();
+    }
 }

@@ -610,9 +610,18 @@ impl Filesystem for LocalFilesystem {
                 .await
                 .map_err(|error| error.to_string())?;
             while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
-                let file_type = entry.file_type().await.map_err(|e| e.to_string())?;
+                let mut file_type = entry.file_type().await.map_err(|e| e.to_string())?;
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
+                // Junction/symlink 的 DirEntry::file_type 不跟随 reparse point（目录
+                // 联接报 is_dir=false、is_file=false），整个链接目录会被静默跳过——
+                // ~/.claude/skills 下的链接式 skill（如 frontend-design）就这样丢的。
+                // 对链接条目补一次跟随后的 metadata 再判型；断链回落原类型跳过。
+                if file_type.is_symlink() {
+                    if let Ok(meta) = tokio::fs::metadata(&path).await {
+                        file_type = meta.file_type();
+                    }
+                }
                 if file_type.is_dir() {
                     if GLOB_SKIP_DIRS.contains(&name.as_str()) {
                         continue;
@@ -955,6 +964,16 @@ impl WorkspaceManager {
                     paths.insert(format!("{}/{}", constants::MEMORY_DIR, name));
                 }
             }
+            // knowledge/ 主题库同入检索范围（策展归档的项目知识）。
+            if let Ok(matches) = fs.glob(rc, "*.md", constants::KNOWLEDGE_DIR).await {
+                for info in matches {
+                    let name = info.path.trim().trim_start_matches('/');
+                    if name.is_empty() || info.is_directory {
+                        continue;
+                    }
+                    paths.insert(format!("{}/{}", constants::KNOWLEDGE_DIR, name));
+                }
+            }
         }
         if self
             .workspace
@@ -976,6 +995,25 @@ impl WorkspaceManager {
                         paths.insert(format!(
                             "{}/{}",
                             constants::MEMORY_DIR,
+                            name.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+        let knowledge_dir = self.workspace.join(constants::KNOWLEDGE_DIR);
+        if let Ok(entries) = std::fs::read_dir(&knowledge_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext == "md")
+                {
+                    if let Some(name) = path.file_name() {
+                        paths.insert(format!(
+                            "{}/{}",
+                            constants::KNOWLEDGE_DIR,
                             name.to_string_lossy()
                         ));
                     }
